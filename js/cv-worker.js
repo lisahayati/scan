@@ -1259,7 +1259,7 @@ function scoreBubbleNorm(normMat, cx, cy, r, isBlueForm) {
   const h = normMat.rows;
   const data = normMat.data;
 
-  // Karena sudah dinormalisasi flat-field (kertas rata ~245), tetap ambil persentil ke-80 ring luar sebagai fine reference
+  // 1. Estimasi kecerahan kertas lokal di ring luar bulatan (persentil ke-80)
   const bgSamples = [];
   const bgR1 = Math.max(4, r * 1.35);
   const bgR2 = Math.max(6, r * 1.85);
@@ -1281,15 +1281,19 @@ function scoreBubbleNorm(normMat, cx, cy, r, isBlueForm) {
   bgSamples.sort((a, b) => a - b);
   const localBg = bgSamples.length ? bgSamples[Math.floor(bgSamples.length * 0.80)] : 245;
 
-  const innerR = Math.max(3, r * 0.66);
+  // 2. Sampel isi dalam bulatan (radius 0.68 * r)
+  const innerR = Math.max(3, r * 0.68);
   const innerR2 = innerR * innerR;
   const xMin = Math.max(0, Math.floor(cx - innerR));
   const xMax = Math.min(w - 1, Math.ceil(cx + innerR));
   const yMin = Math.max(0, Math.floor(cy - innerR));
   const yMax = Math.min(h - 1, Math.ceil(cy + innerR));
 
-  let sumVal = 0, darkCount = 0, total = 0;
-  const darkCutoff = Math.min(localBg - 22, localBg * (isBlueForm ? 0.82 : 0.79));
+  const innerVals = [];
+  let sumVal = 0;
+  let softDarkCount = 0;
+  // Ambang lembut: turun ~11% dari kertas lokal sudah terhitung piksel arsiran pensil tipis!
+  const softCutoff = Math.min(localBg - 14, localBg * (isBlueForm ? 0.89 : 0.86));
 
   for (let y = yMin; y <= yMax; y++) {
     const dy = y - cy;
@@ -1298,40 +1302,104 @@ function scoreBubbleNorm(normMat, cx, cy, r, isBlueForm) {
       const dx = x - cx;
       if (dx * dx + dy * dy <= innerR2) {
         const val = data[off + x];
+        innerVals.push(val);
         sumVal += val;
-        if (val < darkCutoff) darkCount++;
-        total++;
+        if (val < softCutoff) softDarkCount++;
       }
     }
   }
+  const total = innerVals.length;
   if (total === 0) return 0;
+
+  // Rata-rata keseluruhan isi bulatan
   const innerMean = sumVal / total;
-  const contrast = Math.max(0, Math.min(1, (localBg - innerMean) / Math.max(50, localBg * 0.68)));
-  const darkFrac = darkCount / total;
-  return 0.55 * contrast + 0.45 * darkFrac;
+  const meanContrast = Math.max(0, Math.min(1, (localBg - innerMean) / Math.max(45, localBg * 0.56)));
+
+  // Rata-rata 45% piksel tergelap di dalam bulatan: sangat peka terhadap arsiran tipis / tidak penuh 100%!
+  innerVals.sort((a, b) => a - b);
+  const darkSliceN = Math.max(1, Math.floor(total * 0.45));
+  let darkSliceSum = 0;
+  for (let k = 0; k < darkSliceN; k++) darkSliceSum += innerVals[k];
+  const darkSliceMean = darkSliceSum / darkSliceN;
+  const coreContrast = Math.max(0, Math.min(1, (localBg - darkSliceMean) / Math.max(45, localBg * 0.60)));
+
+  const softDarkFrac = softDarkCount / total;
+
+  // Gabungan seimbang: peka terhadap arsiran tipis & tidak penuh, namun tetap stabil pada bulatan kosong
+  return 0.45 * meanContrast + 0.30 * coreContrast + 0.25 * softDarkFrac;
 }
 
+/**
+ * Pembacaan 2-Pass Sheet-Adaptive:
+ * - Pass 1: Ukur skor seluruh bulatan & estimasi tingkat kebisingan bulatan kosong (emptyNoise)
+ *   serta ketebalan arsiran khas siswa pada lembar ini (typicalMarkNet).
+ * - Pass 2: Sesuaikan ambang secara otomatis per lembar siswa sehingga pensil tipis (kurang hitam)
+ *   tetap terdeteksi akurat tanpa menimbulkan false positive pada soal yang benar-benar kosong!
+ */
 function readAnswersCV(normMat, layout, questionCount, isBlueForm, sensitivity) {
   const count = Math.min(questionCount, layout.length);
   const s = Math.max(0.1, Math.min(0.9, sensitivity));
-  const absThresh = (isBlueForm ? 0.26 : 0.31) - (s - 0.5) * 0.20;
-  const relThresh = (isBlueForm ? 0.13 : 0.15) - (s - 0.5) * 0.10;
 
-  const results = [];
+  // Pass 1: hitung skor mentah dan netScore (relatif terhadap 3 bulatan paling terang per baris)
+  const rowsData = [];
+  const emptyDiffs = [];
+  const rowMaxNets = [];
+
   for (let i = 0; i < count; i++) {
     const q = layout[i];
     const rawScores = q.bubbles.map((b) => scoreBubbleNorm(normMat, b.cx, b.cy, b.r, isBlueForm));
     const sorted = [...rawScores].sort((a, b) => a - b);
     const baseline = (sorted[0] + sorted[1] + sorted[2]) / 3;
     const netScores = rawScores.map((sc) => Math.max(0, sc - baseline));
-    const maxNet = Math.max(...netScores);
 
+    // Catat sebaran noise antar bulatan kosong pada baris ini (selisih sorted[2] - sorted[0])
+    emptyDiffs.push(Math.max(0, sorted[2] - sorted[0]));
+    const sortedNet = [...netScores].sort((a, b) => b - a);
+    rowMaxNets.push(sortedNet[0]);
+    rowsData.push({ q, rawScores, baseline, netScores, maxNet: sortedNet[0], secondNet: sortedNet[1] });
+  }
+
+  // Estimasi noise bulatan kosong (persentil ke-85) & ketebalan arsiran khas siswa (persentil ke-65)
+  const sortedEmpty = [...emptyDiffs].sort((a, b) => a - b);
+  const emptyNoise = sortedEmpty.length ? sortedEmpty[Math.floor(sortedEmpty.length * 0.85)] : 0.03;
+
+  const significantNets = rowMaxNets.filter((v) => v > Math.max(0.055, emptyNoise * 1.8)).sort((a, b) => a - b);
+  const typicalMarkNet = significantNets.length >= 3
+    ? significantNets[Math.floor(significantNets.length * 0.60)]
+    : 0.28;
+
+  // Kalibrasi ambang adaptif (dipengaruhi slider sensitivity: 0.50 = seimbang, >0.50 = makin sensitif untuk pensil sangat tipis)
+  const sensScale = 1.0 - (s - 0.5) * 0.9; // 0.5 -> 1.0, 0.8 -> 0.73, 0.2 -> 1.27
+  const noiseFloor = Math.max(isBlueForm ? 0.055 : 0.070, emptyNoise * 2.15);
+  const adaptiveRelThresh = Math.max(
+    noiseFloor,
+    Math.min(isBlueForm ? 0.14 : 0.16, typicalMarkNet * 0.34)
+  ) * sensScale;
+  const adaptiveAbsThresh = Math.max(
+    isBlueForm ? 0.095 : 0.13,
+    Math.min(isBlueForm ? 0.24 : 0.29, adaptiveRelThresh * 1.45)
+  );
+
+  // Pass 2: keputusan tiap nomor soal
+  const results = [];
+  for (let i = 0; i < count; i++) {
+    const { q, rawScores, netScores, maxNet, secondNet } = rowsData[i];
     const markedIndices = [];
+
     for (let opt = 0; opt < 5; opt++) {
-      if (rawScores[opt] >= absThresh && netScores[opt] >= relThresh) {
-        if (netScores[opt] >= maxNet * 0.58) {
-          markedIndices.push(opt);
-        }
+      const raw = rawScores[opt];
+      const net = netScores[opt];
+      const passesStandard = raw >= adaptiveAbsThresh && net >= adaptiveRelThresh;
+
+      // Jalur khusus arsiran sangat tipis namun tunggal & sangat menonjol dibanding 4 bulatan kosong di baris itu
+      const isClearSinglePeak =
+        net === maxNet &&
+        net >= noiseFloor * (0.92 * sensScale) &&
+        raw >= adaptiveAbsThresh * 0.78 &&
+        maxNet >= Math.max(0.045, secondNet * 2.15);
+
+      if ((passesStandard || isClearSinglePeak) && net >= maxNet * 0.56) {
+        markedIndices.push(opt);
       }
     }
 
@@ -1352,7 +1420,7 @@ function readAnswersCV(normMat, layout, questionCount, isBlueForm, sensitivity) 
       readStatus: status,
       scores: rawScores,
       netScores,
-      confidence: markedIndices.length === 1 ? Math.min(1, maxNet / Math.max(0.14, relThresh * 2.1)) : 0,
+      confidence: markedIndices.length === 1 ? Math.min(1, maxNet / Math.max(0.10, adaptiveRelThresh * 2.0)) : 0,
     });
   }
   return results;

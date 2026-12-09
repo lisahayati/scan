@@ -1052,20 +1052,18 @@ function scoreBubble(imgData, cx, cy, r, isBlueForm) {
   bgSamples.sort((a, b) => a - b);
   const localBg = bgSamples.length ? bgSamples[Math.floor(bgSamples.length * 0.80)] : 220;
 
-  // 2. Sampel inti dalam bulatan (radius 0.66 * r)
-  const innerR = Math.max(2.5, r * 0.66);
+  // 2. Sampel inti dalam bulatan (radius 0.68 * r)
+  const innerR = Math.max(2.5, r * 0.68);
   const innerR2 = innerR * innerR;
   const xMin = Math.max(0, Math.floor(cx - innerR));
   const xMax = Math.min(w - 1, Math.ceil(cx + innerR));
   const yMin = Math.max(0, Math.floor(cy - innerR));
   const yMax = Math.min(h - 1, Math.ceil(cy + innerR));
 
+  const innerVals = [];
   let sumVal = 0;
-  let darkCount = 0;
-  let total = 0;
-  // Ambang gelap PROPORSIONAL terhadap localBg -> kebal bayangan gelap foto HP!
-  const relCutoffFactor = isBlueForm ? 0.81 : 0.78;
-  const darkCutoff = Math.min(localBg - 16, localBg * relCutoffFactor);
+  let softDarkCount = 0;
+  const softCutoff = Math.min(localBg - 13, localBg * (isBlueForm ? 0.89 : 0.86));
 
   for (let y = yMin; y <= yMax; y++) {
     const dy = y - cy;
@@ -1073,20 +1071,26 @@ function scoreBubble(imgData, cx, cy, r, isBlueForm) {
       const dx = x - cx;
       if (dx * dx + dy * dy <= innerR2) {
         const val = pxVal(x, y);
+        innerVals.push(val);
         sumVal += val;
-        if (val < darkCutoff) darkCount++;
-        total++;
+        if (val < softCutoff) softDarkCount++;
       }
     }
   }
 
+  const total = innerVals.length;
   if (total === 0) return 0;
   const innerMean = sumVal / total;
-  // Rasio kontras ternormalisasi terhadap kecerahan lokal (bekerja baik pada localBg=90 maupun localBg=250)
-  const contrastDarkness = Math.max(0, Math.min(1, (localBg - innerMean) / Math.max(45, localBg * 0.72)));
-  const darkFraction = darkCount / total;
+  const meanContrast = Math.max(0, Math.min(1, (localBg - innerMean) / Math.max(45, localBg * 0.56)));
 
-  return 0.55 * contrastDarkness + 0.45 * darkFraction;
+  innerVals.sort((a, b) => a - b);
+  const darkSliceN = Math.max(1, Math.floor(total * 0.45));
+  let darkSliceSum = 0;
+  for (let k = 0; k < darkSliceN; k++) darkSliceSum += innerVals[k];
+  const coreContrast = Math.max(0, Math.min(1, (localBg - darkSliceSum / darkSliceN) / Math.max(45, localBg * 0.60)));
+
+  const softDarkFrac = softDarkCount / total;
+  return 0.45 * meanContrast + 0.30 * coreContrast + 0.25 * softDarkFrac;
 }
 
 // ============================================================================
@@ -1209,25 +1213,60 @@ export function processLJK(sourceCanvas, options = {}) {
 function readAnswersFromImageData(imgData, questionsLayout, questionCount, isBlueForm, sensitivity) {
   const count = Math.min(questionCount, questionsLayout.length);
   const s = Math.max(0.1, Math.min(0.9, sensitivity));
-  const absThresh = (isBlueForm ? 0.25 : 0.30) - (s - 0.5) * 0.20;
-  const relThresh = (isBlueForm ? 0.12 : 0.14) - (s - 0.5) * 0.10;
 
-  const results = [];
+  const rowsData = [];
+  const emptyDiffs = [];
+  const rowMaxNets = [];
+
   for (let i = 0; i < count; i++) {
     const q = questionsLayout[i];
     const rawScores = q.bubbles.map((b) => scoreBubble(imgData, b.cx, b.cy, b.r, isBlueForm));
-
     const sorted = [...rawScores].sort((a, b) => a - b);
     const baseline = (sorted[0] + sorted[1] + sorted[2]) / 3;
     const netScores = rawScores.map((sc) => Math.max(0, sc - baseline));
-    const maxNet = Math.max(...netScores);
 
+    emptyDiffs.push(Math.max(0, sorted[2] - sorted[0]));
+    const sortedNet = [...netScores].sort((a, b) => b - a);
+    rowMaxNets.push(sortedNet[0]);
+    rowsData.push({ q, rawScores, netScores, maxNet: sortedNet[0], secondNet: sortedNet[1] });
+  }
+
+  const sortedEmpty = [...emptyDiffs].sort((a, b) => a - b);
+  const emptyNoise = sortedEmpty.length ? sortedEmpty[Math.floor(sortedEmpty.length * 0.85)] : 0.03;
+
+  const significantNets = rowMaxNets.filter((v) => v > Math.max(0.055, emptyNoise * 1.8)).sort((a, b) => a - b);
+  const typicalMarkNet = significantNets.length >= 3
+    ? significantNets[Math.floor(significantNets.length * 0.60)]
+    : 0.28;
+
+  const sensScale = 1.0 - (s - 0.5) * 0.9;
+  const noiseFloor = Math.max(isBlueForm ? 0.055 : 0.070, emptyNoise * 2.15);
+  const adaptiveRelThresh = Math.max(
+    noiseFloor,
+    Math.min(isBlueForm ? 0.14 : 0.16, typicalMarkNet * 0.34)
+  ) * sensScale;
+  const adaptiveAbsThresh = Math.max(
+    isBlueForm ? 0.095 : 0.13,
+    Math.min(isBlueForm ? 0.24 : 0.29, adaptiveRelThresh * 1.45)
+  );
+
+  const results = [];
+  for (let i = 0; i < count; i++) {
+    const { q, rawScores, netScores, maxNet, secondNet } = rowsData[i];
     const markedIndices = [];
+
     for (let opt = 0; opt < 5; opt++) {
-      if (rawScores[opt] >= absThresh && netScores[opt] >= relThresh) {
-        if (netScores[opt] >= maxNet * 0.58) {
-          markedIndices.push(opt);
-        }
+      const raw = rawScores[opt];
+      const net = netScores[opt];
+      const passesStandard = raw >= adaptiveAbsThresh && net >= adaptiveRelThresh;
+      const isClearSinglePeak =
+        net === maxNet &&
+        net >= noiseFloor * (0.92 * sensScale) &&
+        raw >= adaptiveAbsThresh * 0.78 &&
+        maxNet >= Math.max(0.045, secondNet * 2.15);
+
+      if ((passesStandard || isClearSinglePeak) && net >= maxNet * 0.56) {
+        markedIndices.push(opt);
       }
     }
 
@@ -1248,7 +1287,7 @@ function readAnswersFromImageData(imgData, questionsLayout, questionCount, isBlu
       readStatus: status,
       scores: rawScores,
       netScores,
-      confidence: markedIndices.length === 1 ? Math.min(1, maxNet / Math.max(0.14, relThresh * 2.1)) : 0,
+      confidence: markedIndices.length === 1 ? Math.min(1, maxNet / Math.max(0.10, adaptiveRelThresh * 2.0)) : 0,
     });
   }
 

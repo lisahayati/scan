@@ -45,7 +45,7 @@ class CVClient {
 
       this._emitStatus('loading', 'Memuat OpenCV.js WASM...');
       try {
-        this.worker = new Worker('js/cv-worker.js?v=4.10.3');
+        this.worker = new Worker('js/cv-worker.js?v=4.10.4');
       } catch (err) {
         console.warn('[cv-client] Gagal membuat Worker:', err);
         this._emitStatus('fallback', 'Mode JS Lokal aktif');
