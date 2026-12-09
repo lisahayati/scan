@@ -3,13 +3,13 @@
  * Tanpa backend, tanpa dependensi eksternal berat.
  *
  * Fitur utama:
- * - Auto-deteksi fiducial biru / fotokopi hitam-putih
+ * - Integral Image Adaptive Thresholding (setara cv.adaptiveThreshold — kebal bayangan HP)
+ * - Auto-deteksi fiducial biru (adaptif bayangan) & fotokopi hitam-putih
+ * - Auto-deteksi Kotak Jawaban (1-50) untuk foto close-up (rasio 4:3, 16:9, portrait) maupun full A4
  * - 8-DOF Perspective Homography (Gaussian elimination) + bilinear warping
- * - Fine-alignment mikro pada garis bingkai kotak JAWABAN
- * - Blue-channel drop-out scoring (tinta biru LJK menghilang, pensil 2B sangat kontras)
- * - Fallback adaptif untuk LJK fotokopi hitam-putih
+ * - Auto-Snap Grid 25-kolom x 10-baris pada kotak JAWABAN (tahan tepi terpotong & perspektif trapesium)
+ * - Pembacaan bulatan invarian bayangan (Blue-channel drop-out + kontras proporsional lokal)
  * - Pembacaan otomatis Jawaban 1-50 (A-E), Nama Peserta, Nomor Peserta, Paket Soal
- * - Generator simulasi arsiran pensil 2B di atas ljk/ljk.png untuk demo instan
  */
 
 import {
@@ -18,23 +18,21 @@ import {
   FULL_CANVAS,
   FULL_REF,
   JAWABAN_CANVAS,
+  JAWABAN_V_ROWS,
+  JAWABAN_U_GROUPS,
   FULL_JAWABAN_BOX,
   FULL_NAMA_GRID,
   FULL_NOPES_GRID,
   FULL_PAKET_GRID,
   DEFAULT_CORNERS,
   getJawabanBoxBubbles,
-  getFullCanvasJawabanBubbles,
 } from './template.js';
 
-/**
- * Menyelesaikan matriks homografi 3x3 (8-DOF) dari 4 titik dst -> 4 titik src
- * sehingga kita dapat melakukan inverse-mapping (dst x,y -> src x,y) saat warp.
- */
+// ============================================================================
+// Homography & Perspective Warping
+// ============================================================================
+
 export function computeHomography(dstPts, srcPts) {
-  // Persamaan:
-  // u = (h0*x + h1*y + h2) / (h6*x + h7*y + 1)
-  // v = (h3*x + h4*y + h5) / (h6*x + h7*y + 1)
   const A = [];
   const b = [];
   for (let i = 0; i < 4; i++) {
@@ -56,7 +54,6 @@ function solveLinearSystem(A, b) {
   const n = b.length;
   const M = A.map((row, i) => [...row, b[i]]);
   for (let col = 0; col < n; col++) {
-    // Partial pivoting
     let pivotRow = col;
     let maxVal = Math.abs(M[col][col]);
     for (let r = col + 1; r < n; r++) {
@@ -94,10 +91,6 @@ export function applyHomography(H, x, y) {
   };
 }
 
-/**
- * Melakukan perspective warp dari source ImageData ke kanvas tujuan berukuran (dstW x dstH)
- * menggunakan interpolasi bilinear.
- */
 export function warpPerspective(srcImageData, dstW, dstH, dstQuad, srcQuad) {
   const H = computeHomography(dstQuad, srcQuad);
   const out = new ImageData(dstW, dstH);
@@ -158,8 +151,64 @@ export function warpPerspective(srcImageData, dstW, dstH, dstQuad, srcQuad) {
   return out;
 }
 
+// ============================================================================
+// Integral Image Adaptive Thresholding (Kebal Bayangan & Cahaya Tidak Rata)
+// ============================================================================
+
+/**
+ * Membangun peta biner adaptif menggunakan Integral Image (Summed-Area Table).
+ * Menghilangkan efek bayangan berat dari foto kamera HP dalam O(W*H) ~2ms.
+ * Channel yang dipakai adalah Red (membuat tinta biru LJK dan pensil hitam sama-sama gelap tajam).
+ */
+function buildAdaptiveInkMask(imgData, windowRadius = 15, relDrop = 0.12, minDrop = 12) {
+  const { data, width: w, height: h } = imgData;
+  const stride = w + 1;
+  const integral = new Float64Array(stride * (h + 1));
+  const gray = new Uint8Array(w * h);
+
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    const rowOff = (y + 1) * stride;
+    const prevOff = y * stride;
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      // Dominan Red+Green agar tinta cetak biru LJK tampak sangat gelap terhadap kertas
+      const v = (data[i] * 0.65 + data[i + 1] * 0.25 + data[i + 2] * 0.10) | 0;
+      gray[y * w + x] = v;
+      rowSum += v;
+      integral[rowOff + x + 1] = integral[prevOff + x + 1] + rowSum;
+    }
+  }
+
+  const mask = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - windowRadius);
+    const y1 = Math.min(h - 1, y + windowRadius);
+    const topOff = y0 * stride;
+    const botOff = (y1 + 1) * stride;
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - windowRadius);
+      const x1 = Math.min(w - 1, x + windowRadius);
+      const area = (x1 - x0 + 1) * (y1 - y0 + 1);
+      const sum =
+        integral[botOff + x1 + 1] -
+        integral[topOff + x1 + 1] -
+        integral[botOff + x0] +
+        integral[topOff + x0];
+      const localMean = sum / area;
+      const v = gray[y * w + x];
+      const drop = Math.max(minDrop, localMean * relDrop);
+      if (localMean - v > drop) {
+        mask[y * w + x] = 1;
+      }
+    }
+  }
+  return mask;
+}
+
 /**
  * Mengecek apakah gambar menggunakan tinta cetak biru (LJK asli) atau fotokopi hitam-putih.
+ * Menggunakan rasio biru adaptif agar tetap terdeteksi di foto HP berbayang.
  */
 export function detectColorMode(imageData) {
   const { data, width, height } = imageData;
@@ -173,28 +222,27 @@ export function detectColorMode(imageData) {
       const g = data[i + 1];
       const b = data[i + 2];
       totalSampled++;
-      if (b - r > 28 && b > 105 && r < 185) {
+      const diff = b - r;
+      if (diff > 18 && b > 55 && diff >= b * 0.14 && r < 195 && g >= r) {
         blueCount++;
       }
     }
   }
   const blueRatio = blueCount / Math.max(1, totalSampled);
   return {
-    isBlueForm: blueRatio > 0.012,
+    isBlueForm: blueRatio > 0.010,
     blueRatio,
   };
 }
 
-/**
- * Mendeteksi 4 sudut referensi secara otomatis pada gambar sumber.
- * Mengembalikan koordinat ternormalisasi [TL, TR, BR, BL] (masing-masing x,y dalam 0..1)
- * serta status `autoDetected` dan `confidence`.
- */
+// ============================================================================
+// Auto-Deteksi Sudut LJK (Mode Full A4 & Mode Kotak Jawaban 1-50)
+// ============================================================================
+
 export function detectCornersAuto(sourceCanvas, mode = 'full') {
   const srcW = sourceCanvas.width;
   const srcH = sourceCanvas.height;
 
-  // Downsample ke lebar ~540px agar deteksi sangat cepat (< 20ms)
   const targetW = Math.min(540, srcW);
   const scale = targetW / srcW;
   const w = Math.round(srcW * scale);
@@ -208,36 +256,14 @@ export function detectCornersAuto(sourceCanvas, mode = 'full') {
   const imgData = ctx.getImageData(0, 0, w, h);
   const { isBlueForm } = detectColorMode(imgData);
 
-  // Jika mode 'jawaban' dan gambar adalah landscape crop (rasio > 1.8), langsung deteksi kotak jawaban
-  if (mode === 'jawaban' && srcW / srcH > 1.8) {
-    const boxResult = detectJawabanBoxEdges(imgData, isBlueForm);
-    if (boxResult) {
-      return {
-        corners: boxResult.corners,
-        autoDetected: true,
-        confidence: boxResult.confidence,
-        isBlueForm,
-        message: 'Bingkai kotak JAWABAN terdeteksi otomatis',
-      };
-    }
-    return {
-      corners: [
-        { x: 0.04, y: 0.08 },
-        { x: 0.96, y: 0.08 },
-        { x: 0.96, y: 0.92 },
-        { x: 0.04, y: 0.92 },
-      ],
-      autoDetected: false,
-      confidence: 0.3,
-      isBlueForm,
-      message: 'Geser 4 pin sudut agar pas di bingkai kotak JAWABAN',
-    };
-  }
+  // Bangun adaptive ink mask sekali (kebal bayangan foto HP & fotokopi)
+  const inkMask = buildAdaptiveInkMask(imgData, Math.max(10, Math.round(w * 0.028)), 0.11, 11);
 
-  // Coba deteksi 3 fiducial solid utama LJK (TL, TR, BL)
-  const fullRes = detectFullFiducials(imgData, isBlueForm);
-  if (fullRes) {
-    if (mode === 'full') {
+  // 1. Coba deteksi 3 fiducial solid LJK utuh (bekerja untuk scanner datar & foto HP full A4!)
+  const fullRes = detectFullFiducials(imgData, inkMask, isBlueForm);
+
+  if (mode === 'full') {
+    if (fullRes) {
       return {
         corners: fullRes.corners,
         autoDetected: true,
@@ -245,177 +271,190 @@ export function detectCornersAuto(sourceCanvas, mode = 'full') {
         isBlueForm,
         message: 'Marker sudut LJK terdeteksi otomatis',
       };
-    } else {
-      // User di mode 'jawaban', tetapi mengupload foto LJK utuh: proyeksikan langsung ke 4 sudut kotak JAWABAN!
-      const refQuad = [
-        { x: 0, y: 0 },
-        { x: 1, y: 0 },
-        { x: 1, y: 1 },
-        { x: 0, y: 1 },
+    }
+    return {
+      corners: DEFAULT_CORNERS.full.map((p) => ({ ...p })),
+      autoDetected: false,
+      confidence: 0.2,
+      isBlueForm,
+      message: 'Deteksi otomatis belum yakin — geser 4 pin sudut agar tepat di sudut LJK',
+    };
+  }
+
+  // MODE 'jawaban' (Scan Kotak Jawaban 1-50)
+  // Kasus A: Foto yang diupload adalah LJK utuh (fiducial full-page terdeteksi) -> proyeksikan ke kotak JAWABAN & perhalus!
+  if (fullRes) {
+    const refQuad = [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+      { x: 1, y: 1 },
+      { x: 0, y: 1 },
+    ];
+    const H = computeHomography(refQuad, fullRes.corners);
+    if (H) {
+      const { u0, u1, v0, v1 } = FULL_JAWABAN_BOX;
+      let jawCorners = [
+        applyHomography(H, u0, v0),
+        applyHomography(H, u1, v0),
+        applyHomography(H, u1, v1),
+        applyHomography(H, u0, v1),
       ];
-      const H = computeHomography(refQuad, fullRes.corners);
-      if (H) {
-        const { u0, u1, v0, v1 } = FULL_JAWABAN_BOX;
-        return {
-          corners: [
-            applyHomography(H, u0, v0),
-            applyHomography(H, u1, v0),
-            applyHomography(H, u1, v1),
-            applyHomography(H, u0, v1),
-          ],
-          autoDetected: true,
-          confidence: fullRes.confidence,
-          isBlueForm,
-          message: 'Kotak JAWABAN pada LJK utuh terdeteksi otomatis',
-        };
-      }
+      jawCorners = refineJawabanQuadOnMask(inkMask, w, h, jawCorners);
+      return {
+        corners: jawCorners,
+        autoDetected: true,
+        confidence: fullRes.confidence,
+        isBlueForm,
+        message: 'Kotak JAWABAN (1–50) pada LJK terdeteksi otomatis',
+      };
     }
   }
 
-  // Fallback jika fiducial tidak terdeteksi
+  // Kasus B: Foto close-up kotak JAWABAN (berfungsi untuk SEMUA rasio kamera HP: 4:3, 16:9, portrait, maupun crop!)
+  const boxResult = detectJawabanBoxCloseUp(inkMask, w, h);
+  if (boxResult) {
+    return {
+      corners: boxResult.corners,
+      autoDetected: true,
+      confidence: boxResult.confidence,
+      isBlueForm,
+      message: 'Bingkai kotak JAWABAN (1–50) terdeteksi otomatis',
+    };
+  }
+
+  // Fallback jika foto terlalu miring / terpotong: beri kotak awal proporsional 3.37:1 di tengah gambar
+  const aspect = srcW / srcH;
+  const targetRatio = 3.37;
+  let boxW = 0.88;
+  let boxH = (boxW * aspect) / targetRatio;
+  if (boxH > 0.78) {
+    boxH = 0.78;
+    boxW = (boxH * targetRatio) / aspect;
+  }
+  const x0 = (1 - boxW) / 2;
+  const y0 = (1 - boxH) / 2;
+
   return {
-    corners: DEFAULT_CORNERS[mode].map((p) => ({ ...p })),
+    corners: [
+      { x: x0, y: y0 },
+      { x: x0 + boxW, y: y0 },
+      { x: x0 + boxW, y: y0 + boxH },
+      { x: x0, y: y0 + boxH },
+    ],
     autoDetected: false,
-    confidence: 0.2,
+    confidence: 0.25,
     isBlueForm,
-    message: 'Deteksi otomatis belum yakin — geser 4 pin sudut agar tepat di sudut LJK',
+    message: 'Geser 4 pin sudut agar pas di bingkai kotak JAWABAN (1–50)',
   };
 }
 
 /**
- * Mencari 3 kotak fiducial besar (TL, TR, BL) dan menyempurnakan titik BR.
+ * Mendeteksi 3 kotak fiducial besar (TL, TR, BL) pada LJK utuh.
+ * Memakai ambang biru adaptif bayangan (b > 42) + fallback adaptive inkMask untuk fotokopi/bayangan ekstrem.
  */
-function detectFullFiducials(imgData, isBlueForm) {
+function detectFullFiducials(imgData, inkMask, isBlueForm) {
   const { data, width: w, height: h } = imgData;
-  const mask = new Uint8Array(w * h);
 
+  const findSquaresFromMask = (mask) => {
+    const visited = new Uint8Array(w * h);
+    const queue = new Int32Array(w * h);
+    const list = [];
+    const minDim = Math.max(6, Math.floor(w * 0.015));
+    const maxDim = Math.ceil(w * 0.055);
+
+    for (let y = 2; y < h - 2; y++) {
+      for (let x = 2; x < w - 2; x++) {
+        const start = y * w + x;
+        if (!mask[start] || visited[start]) continue;
+
+        let head = 0, tail = 0;
+        queue[tail++] = start;
+        visited[start] = 1;
+
+        let minX = x, maxX = x, minY = y, maxY = y;
+        let sumX = 0, sumY = 0, count = 0;
+
+        while (head < tail) {
+          const cur = queue[head++];
+          const cx = cur % w;
+          const cy = (cur / w) | 0;
+          count++;
+          sumX += cx;
+          sumY += cy;
+          if (cx < minX) minX = cx;
+          if (cx > maxX) maxX = cx;
+          if (cy < minY) minY = cy;
+          if (cy > maxY) maxY = cy;
+
+          if (cx > 0) {
+            const ni = cur - 1;
+            if (mask[ni] && !visited[ni]) { visited[ni] = 1; queue[tail++] = ni; }
+          }
+          if (cx + 1 < w) {
+            const ni = cur + 1;
+            if (mask[ni] && !visited[ni]) { visited[ni] = 1; queue[tail++] = ni; }
+          }
+          if (cy > 0) {
+            const ni = cur - w;
+            if (mask[ni] && !visited[ni]) { visited[ni] = 1; queue[tail++] = ni; }
+          }
+          if (cy + 1 < h) {
+            const ni = cur + w;
+            if (mask[ni] && !visited[ni]) { visited[ni] = 1; queue[tail++] = ni; }
+          }
+        }
+
+        const bw = maxX - minX + 1;
+        const bh = maxY - minY + 1;
+        if (bw < minDim || bw > maxDim || bh < minDim || bh > maxDim) continue;
+        const aspect = bh / bw;
+        if (aspect < 0.65 || aspect > 1.50) continue;
+        const fillRatio = count / (bw * bh);
+        if (fillRatio < 0.68) continue;
+
+        list.push({
+          x: sumX / count,
+          y: sumY / count,
+          bw,
+          bh,
+          area: count,
+          fillRatio,
+          nx: (sumX / count) / w,
+          ny: (sumY / count) / h,
+        });
+      }
+    }
+    return list;
+  };
+
+  let candidates = [];
   if (isBlueForm) {
+    // Mask biru adaptif bayangan: tetap menangkap kotak biru gelap di bayangan (seperti RGB 46,77,90 pada foto HP!)
+    const blueMask = new Uint8Array(w * h);
     for (let i = 0, p = 0; i < data.length; i += 4, p++) {
       const r = data[i], g = data[i + 1], b = data[i + 2];
-      // Piksel tinta biru LJK yang solid (bukan kertas putih atau arsiran pensil abu-abu)
-      if (b - r > 26 && b > 95 && r < 185 && g > 50) {
-        mask[p] = 1;
+      const diff = b - r;
+      if (diff > 18 && b > 42 && diff >= b * 0.15 && r < 190 && g >= r) {
+        blueMask[p] = 1;
       }
     }
-  } else {
-    // Fotokopi hitam-putih: hitung ambang adaptif sederhana per blok 32x32
-    const bs = 32;
-    const gw = Math.ceil(w / bs);
-    const gh = Math.ceil(h / bs);
-    const blockMean = new Float32Array(gw * gh);
-    const blockCnt = new Uint32Array(gw * gh);
-    for (let y = 0; y < h; y++) {
-      const gy = (y / bs) | 0;
-      for (let x = 0; x < w; x++) {
-        const i = (y * w + x) * 4;
-        const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-        const bi = gy * gw + ((x / bs) | 0);
-        blockMean[bi] += lum;
-        blockCnt[bi]++;
-      }
-    }
-    for (let i = 0; i < blockMean.length; i++) {
-      blockMean[i] /= Math.max(1, blockCnt[i]);
-    }
-    for (let y = 0; y < h; y++) {
-      const gy = (y / bs) | 0;
-      for (let x = 0; x < w; x++) {
-        const p = y * w + x;
-        const i = p * 4;
-        const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-        const mean = blockMean[gy * gw + ((x / bs) | 0)];
-        if (lum < Math.min(145, mean - 32)) {
-          mask[p] = 1;
-        }
-      }
-    }
+    candidates = findSquaresFromMask(blueMask);
   }
 
-  // Connected components untuk mencari kotak padat berukuran ~1.4%..4.8% lebar gambar
-  const visited = new Uint8Array(w * h);
-  const queue = new Int32Array(w * h);
-  const candidates = [];
-  const minDim = Math.max(5, Math.floor(w * 0.011));
-  const maxDim = Math.ceil(w * 0.055);
-
-  for (let y = 2; y < h - 2; y++) {
-    for (let x = 2; x < w - 2; x++) {
-      const start = y * w + x;
-      if (!mask[start] || visited[start]) continue;
-
-      let head = 0;
-      let tail = 0;
-      queue[tail++] = start;
-      visited[start] = 1;
-
-      let minX = x, maxX = x, minY = y, maxY = y;
-      let sumX = 0, sumY = 0, count = 0;
-
-      while (head < tail) {
-        const cur = queue[head++];
-        const cx = cur % w;
-        const cy = (cur / w) | 0;
-        count++;
-        sumX += cx;
-        sumY += cy;
-        if (cx < minX) minX = cx;
-        if (cx > maxX) maxX = cx;
-        if (cy < minY) minY = cy;
-        if (cy > maxY) maxY = cy;
-
-        // 4-connectivity
-        if (cx > 0) {
-          const ni = cur - 1;
-          if (mask[ni] && !visited[ni]) { visited[ni] = 1; queue[tail++] = ni; }
-        }
-        if (cx + 1 < w) {
-          const ni = cur + 1;
-          if (mask[ni] && !visited[ni]) { visited[ni] = 1; queue[tail++] = ni; }
-        }
-        if (cy > 0) {
-          const ni = cur - w;
-          if (mask[ni] && !visited[ni]) { visited[ni] = 1; queue[tail++] = ni; }
-        }
-        if (cy + 1 < h) {
-          const ni = cur + w;
-          if (mask[ni] && !visited[ni]) { visited[ni] = 1; queue[tail++] = ni; }
-        }
-      }
-
-      const bw = maxX - minX + 1;
-      const bh = maxY - minY + 1;
-      if (bw < minDim || bw > maxDim || bh < minDim || bh > maxDim) continue;
-
-      const aspect = bh / bw;
-      // Kotak fiducial hampir persegi (38x36 -> aspect ~0.95); timing mark tipis (~0.30) tersaring keluar!
-      if (aspect < 0.62 || aspect > 1.55) continue;
-
-      const fillRatio = count / (bw * bh);
-      if (fillRatio < 0.52) continue;
-
-      candidates.push({
-        x: sumX / count,
-        y: sumY / count,
-        bw,
-        bh,
-        area: count,
-        fillRatio,
-        nx: (sumX / count) / w,
-        ny: (sumY / count) / h,
-      });
-    }
+  // Jika mask biru kurang dari 3 kandidat (misal fotokopi H/P atau cahaya sangat kuning), pakai adaptive inkMask
+  if (candidates.length < 3) {
+    candidates = findSquaresFromMask(inkMask);
   }
 
   if (candidates.length < 3) return null;
 
-  // Kuadran kandidat
-  const tlCands = candidates.filter((c) => c.nx < 0.35 && c.ny < 0.30);
-  const trCands = candidates.filter((c) => c.nx > 0.65 && c.ny < 0.30);
-  const blCands = candidates.filter((c) => c.nx < 0.35 && c.ny > 0.65);
+  // Kuadran diperluas (ny < 0.42 untuk foto HP 9:16 yang punya latar meja/lantai di atas kertas!)
+  const tlCands = candidates.filter((c) => c.nx < 0.42 && c.ny < 0.42);
+  const trCands = candidates.filter((c) => c.nx > 0.58 && c.ny < 0.42);
+  const blCands = candidates.filter((c) => c.nx < 0.42 && c.ny > 0.52);
 
   if (!tlCands.length || !trCands.length || !blCands.length) return null;
 
-  // Evaluasi kombinasi terbaik (TL, TR, BL) berdasarkan kesamaan ukuran, jarak ekstrem, dan sudut ~90 derajat
   let bestTriple = null;
   let bestScore = -Infinity;
 
@@ -424,36 +463,32 @@ function detectFullFiducials(imgData, isBlueForm) {
       const dxTop = tr.x - tl.x;
       const dyTop = tr.y - tl.y;
       const distTop = Math.hypot(dxTop, dyTop);
-      if (distTop < w * 0.45) continue;
+      if (distTop < w * 0.42) continue;
 
       for (const bl of blCands) {
         const dxLeft = bl.x - tl.x;
         const dyLeft = bl.y - tl.y;
         const distLeft = Math.hypot(dxLeft, dyLeft);
-        if (distLeft < h * 0.45) continue;
+        if (distLeft < h * 0.35) continue;
 
-        // Sudut antara TL->TR dan TL->BL harus dekat 90 derajat (cos ~ 0)
         const cosAngle = (dxTop * dxLeft + dyTop * dyLeft) / (distTop * distLeft);
         if (Math.abs(cosAngle) > 0.28) continue;
 
-        // Rasio distTop / distLeft ideal = 1475 / 1920 = 0.768
         const ratio = distTop / distLeft;
-        if (ratio < 0.52 || ratio > 1.10) continue;
+        if (ratio < 0.52 || ratio > 1.05) continue;
 
-        // Ukuran ketiga fiducial harus relatif seragam
         const avgSize = (tl.bw + tr.bw + bl.bw) / 3;
         const sizeVar =
           (Math.abs(tl.bw - avgSize) + Math.abs(tr.bw - avgSize) + Math.abs(bl.bw - avgSize)) /
           Math.max(1, avgSize);
 
-        // Preferensi TR paling kanan (menghindari kotak fiducial atas sekunder di x=0.86)
         const score =
           (1 - Math.abs(cosAngle) * 3) * 35 +
-          (1 - Math.abs(ratio - 0.768) * 2.5) * 35 +
+          (1 - Math.abs(ratio - 0.768) * 2.5) * 38 +
           (1 - sizeVar) * 15 +
-          (tr.nx - tl.nx) * 25 +
+          (tr.nx - tl.nx) * 26 +
           (bl.ny - tl.ny) * 20 +
-          (tl.fillRatio + tr.fillRatio + bl.fillRatio) * 5;
+          (tl.fillRatio + tr.fillRatio + bl.fillRatio) * 8;
 
         if (score > bestScore) {
           bestScore = score;
@@ -466,14 +501,14 @@ function detectFullFiducials(imgData, isBlueForm) {
   if (!bestTriple) return null;
 
   const { tl, tr, bl } = bestTriple;
-  // Titik BR awal dari estimasi paralelogram (affine)
+  // Estimasi awal BR (paralelogram / affine)
   let br = {
     x: tr.x + bl.x - tl.x,
     y: tr.y + bl.y - tl.y,
   };
 
-  // Coba perhalus perspektif titik BR menggunakan sudut kanan bawah kotak JAWABAN (1.016, 0.978)
-  const refinedBR = refineBottomRightPerspective(mask, w, h, tl, tr, bl, br);
+  // Perhalus titik BR memakai inkMask adaptif (bekerja meskipun berbayang atau perspektif trapesium!)
+  const refinedBR = refineBottomRightPerspective(inkMask, w, h, tl, tr, bl, br);
   if (refinedBR) {
     br = refinedBR;
   }
@@ -485,60 +520,28 @@ function detectFullFiducials(imgData, isBlueForm) {
       { x: br.x / w, y: br.y / h },
       { x: bl.x / w, y: bl.y / h },
     ],
-    confidence: Math.min(0.98, Math.max(0.65, bestScore / 130)),
+    confidence: Math.min(0.98, Math.max(0.68, bestScore / 135)),
   };
 }
 
 /**
- * Menyempurnakan estimasi titik BR (u=1, v=1) jika foto memiliki kemiringan perspektif,
- * dengan mencari tepi kanan serta PASANGAN garis horizontal (atas & bawah kotak JAWABAN)
- * yang jaraknya tepat sesuai proporsi template (0.226 * tinggi fiducial).
- * Pencocokan berpasangan mencegah detektor melompat ke garis kotak SALINLAH di bawahnya.
+ * Menyempurnakan sudut BR (u=1, v=1) menggunakan adaptive inkMask.
+ * Mendeteksi pasangan garis atas & bawah kotak JAWABAN di sisi kanan, serta garis kanan (jika tidak terpotong).
+ * Jika tepi kanan kertas melebar sedikit keluar tepi foto (perspektif foto HP), gunakan estimasi trapesium + kolom 5E.
  */
-function refineBottomRightPerspective(mask, w, h, tl, tr, bl, brEst) {
+function refineBottomRightPerspective(inkMask, w, h, tl, tr, bl, brEst) {
   const vx1 = tr.x - tl.x, vy1 = tr.y - tl.y;
   const vx2 = bl.x - tl.x, vy2 = bl.y - tl.y;
 
-  // Prediksi sudut kanan-atas & kanan-bawah kotak JAWABAN:
-  // u = 1.016, vTop = 0.75162, vBot = 0.97767
   const predRightX = tl.x + 1.016 * vx1 + 0.865 * vx2;
   const predTopY = tl.y + 1.016 * vy1 + 0.75162 * vy2;
   const predBotY = tl.y + 1.016 * vy1 + 0.97767 * vy2;
   const expectedBoxH = predBotY - predTopY;
   if (expectedBoxH < 30) return null;
 
-  // Batas pencarian konservatif (±2.6% lebar/tinggi) agar tidak melompat ke fitur lain
-  const searchX = Math.max(8, Math.round(w * 0.028));
-  const searchY = Math.max(8, Math.round(expectedBoxH * 0.16));
-
-  const x0 = Math.max(4, Math.floor(predRightX - searchX));
-  const x1 = Math.min(w - 5, Math.ceil(predRightX + searchX));
-  const vyStart = Math.max(4, Math.floor(predTopY + expectedBoxH * 0.12));
-  const vyEnd = Math.min(h - 5, Math.ceil(predBotY - expectedBoxH * 0.12));
-  if (x1 - x0 < 6 || vyEnd - vyStart < 20) return null;
-
-  // 1. Cari garis vertikal tepi kanan kotak JAWABAN
-  let bestX = -1, bestXScore = -1;
-  for (let x = x0; x <= x1; x++) {
-    let cnt = 0;
-    for (let y = vyStart; y <= vyEnd; y++) {
-      if (mask[y * w + x] || mask[y * w + x - 1] || mask[y * w + x + 1]) cnt++;
-    }
-    // Sedikit preferensi pada posisi yang dekat dengan prediksi affine untuk mencegah tie-break acak
-    const proxBonus = 1 - Math.abs(x - predRightX) / (searchX + 1) * 0.08;
-    const score = cnt * proxBonus;
-    if (score > bestXScore) {
-      bestXScore = score;
-      bestX = x;
-    }
-  }
-
-  const minVHits = (vyEnd - vyStart) * 0.55;
-  if (bestX < 0 || bestXScore < minVHits) return null;
-
-  // 2. Cari pasangan (dy) yang memaksimalkan garis horizontal ATAS + BAWAH kotak JAWABAN bersamaan
-  const hxStart = Math.max(4, Math.floor(bestX - w * 0.25));
-  const hxEnd = Math.min(w - 5, Math.floor(bestX - 4));
+  // 1. Cari pasangan garis horizontal (top + bottom kotak JAWABAN) di kuadran kanan bawah
+  const hxEnd = Math.min(w - 5, Math.floor(Math.min(w - 5, predRightX) - 4));
+  const hxStart = Math.max(4, Math.floor(hxEnd - w * 0.25));
   const hSpan = hxEnd - hxStart;
   if (hSpan < 30) return null;
 
@@ -547,21 +550,22 @@ function refineBottomRightPerspective(mask, w, h, tl, tr, bl, brEst) {
     if (yi < 2 || yi >= h - 2) return 0;
     let cnt = 0;
     for (let x = hxStart; x <= hxEnd; x++) {
-      if (mask[yi * w + x] || mask[(yi - 1) * w + x] || mask[(yi + 1) * w + x]) cnt++;
+      if (inkMask[yi * w + x] || inkMask[(yi - 1) * w + x] || inkMask[(yi + 1) * w + x]) cnt++;
     }
     return cnt;
   };
 
+  const searchY = Math.max(5, Math.round(expectedBoxH * 0.08));
   let bestDy = 0;
   let bestPairScore = -1;
   let bestTopHits = 0;
   let bestBotHits = 0;
+
   for (let dy = -searchY; dy <= searchY; dy++) {
     const topHits = countH(predTopY + dy);
     const botHits = countH(predBotY + dy);
-    // Keduanya (atas & bawah) harus kuat sekaligus!
     const pairScore = Math.min(topHits, botHits) * 1.4 + (topHits + botHits) * 0.5;
-    const proxBonus = 1 - Math.abs(dy) / (searchY + 1) * 0.06;
+    const proxBonus = 1 - Math.abs(dy) / (searchY + 1) * 0.08;
     if (pairScore * proxBonus > bestPairScore) {
       bestPairScore = pairScore * proxBonus;
       bestDy = dy;
@@ -570,165 +574,467 @@ function refineBottomRightPerspective(mask, w, h, tl, tr, bl, brEst) {
     }
   }
 
+  let newY = brEst.y;
   const minHHits = hSpan * 0.50;
-  if (bestTopHits < minHHits || bestBotHits < minHHits) {
-    return null;
+  if (bestTopHits >= minHHits && bestBotHits >= minHHits) {
+    newY = brEst.y + bestDy / 0.978;
   }
 
-  // Konversi pergeseran kotak JAWABAN (v ≈ 0.978) ke titik virtual BR (v = 1.0)
-  const dx = bestX - predRightX;
-  return {
-    x: brEst.x + dx,
-    y: brEst.y + bestDy / 0.978,
-  };
-}
+  // 2. Cari tepi vertikal kanan kotak JAWABAN (hanya bila masih berada jauh di dalam gambar dan konsisten perspektif)
+  let newX = brEst.x;
+  let foundRightEdge = false;
+  const leftExpand = tl.x - bl.x; // > 0 jika bagian bawah kertas melebar keluar (perspektif foto HP)
+  // Jika kertas melebar di bawah, tepi kanan bawah juga pasti >= TR.x (tidak mungkin menyusut jauh ke kiri!)
+  const minPlausibleRightX = leftExpand > 2.5 ? tr.x + 1 : predRightX - w * 0.032;
 
-/**
- * Mendeteksi bingkai kotak JAWABAN pada foto yang sudah fokus/crop ke area JAWABAN (landscape).
- */
-function detectJawabanBoxEdges(imgData, isBlueForm) {
-  const { data, width: w, height: h } = imgData;
-  const mask = new Uint8Array(w * h);
+  if (predRightX < w - 12 && minPlausibleRightX < w - 5) {
+    const searchX = Math.max(8, Math.round(w * 0.032));
+    const x0 = Math.max(4, Math.floor(Math.max(minPlausibleRightX, predRightX - searchX)));
+    const x1 = Math.min(w - 3, Math.ceil(predRightX + searchX));
+    const vyStart = Math.max(4, Math.floor(predTopY + bestDy + expectedBoxH * 0.12));
+    const vyEnd = Math.min(h - 5, Math.ceil(predBotY + bestDy - expectedBoxH * 0.12));
+    const vSpan = vyEnd - vyStart;
 
-  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
-    const r = data[i], g = data[i + 1], b = data[i + 2];
-    if (isBlueForm) {
-      if (b - r > 22 && b > 90 && r < 190) mask[p] = 1;
-    } else {
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      if (lum < 135) mask[p] = 1;
-    }
-  }
-
-  // Cari tepi kiri & kanan pada pita tengah vertikal (y = 20%..80%)
-  const yMid0 = Math.floor(h * 0.22);
-  const yMid1 = Math.floor(h * 0.78);
-  const minV = (yMid1 - yMid0) * 0.45;
-  let leftX = -1, rightX = -1;
-
-  for (let x = 2; x < Math.floor(w * 0.22); x++) {
-    let cnt = 0;
-    for (let y = yMid0; y < yMid1; y++) if (mask[y * w + x]) cnt++;
-    if (cnt >= minV) { leftX = x; break; }
-  }
-  for (let x = w - 3; x > Math.floor(w * 0.78); x--) {
-    let cnt = 0;
-    for (let y = yMid0; y < yMid1; y++) if (mask[y * w + x]) cnt++;
-    if (cnt >= minV) { rightX = x; break; }
-  }
-
-  if (leftX < 0 || rightX < 0 || rightX - leftX < w * 0.55) return null;
-
-  // Cari tepi horizontal (header atas, garis bawah header, dan tepi bawah kotak)
-  const xMid0 = leftX + Math.floor((rightX - leftX) * 0.15);
-  const xMid1 = rightX - Math.floor((rightX - leftX) * 0.15);
-  const minH = (xMid1 - xMid0) * 0.40;
-
-  const hLines = [];
-  for (let y = 2; y < h - 2; y++) {
-    let cnt = 0;
-    for (let x = xMid0; x < xMid1; x++) if (mask[y * w + x]) cnt++;
-    if (cnt >= minH) {
-      if (hLines.length === 0 || y - hLines[hLines.length - 1] > 4) {
-        hLines.push(y);
+    if (x1 - x0 >= 4 && vSpan >= 20) {
+      let bestX = -1, bestXScore = -1;
+      for (let x = x0; x <= x1; x++) {
+        let cnt = 0;
+        let outsideCnt = 0;
+        for (let y = vyStart; y <= vyEnd; y++) {
+          if (inkMask[y * w + x] || inkMask[y * w + x - 1] || inkMask[y * w + x + 1]) cnt++;
+          if (x + 5 < w && inkMask[y * w + x + 5]) outsideCnt++;
+        }
+        if (outsideCnt > vSpan * 0.25) continue;
+        const proxBonus = 1 - Math.abs(x - predRightX) / (searchX + 1) * 0.08;
+        if (cnt * proxBonus > bestXScore) {
+          bestXScore = cnt * proxBonus;
+          bestX = x;
+        }
+      }
+      if (bestX >= 0 && bestXScore >= vSpan * 0.58) {
+        newX = brEst.x + (bestX - predRightX);
+        foundRightEdge = true;
       }
     }
   }
 
-  if (hLines.length < 2) return null;
-  const bottomY = hLines[hLines.length - 1];
-  // Jika ada 2 garis berdekatan di atas (header tulisan JAWABAN), ambil garis kedua (batas atas area bulatan)
-  let topY = hLines[0];
-  if (hLines.length >= 3 && hLines[1] - hLines[0] < h * 0.18 && hLines[1] < h * 0.35) {
-    topY = hLines[1];
+  // Jika garis kanan terpotong tepi kanan foto HP (perspektif trapesium di mana sisi kiri melebar bl.x < tl.x),
+  // estimasikan pelebaran kanan secara simetris agar seluruh grid LJK (Nama, No. Peserta, Jawaban) lurus presisi!
+  if (!foundRightEdge && leftExpand > 2.5 && leftExpand < w * 0.09) {
+    newX = tr.x + leftExpand * 0.72;
   }
 
-  if (bottomY - topY < h * 0.45) return null;
-
-  return {
-    corners: [
-      { x: leftX / w, y: topY / h },
-      { x: rightX / w, y: topY / h },
-      { x: rightX / w, y: bottomY / h },
-      { x: leftX / w, y: bottomY / h },
-    ],
-    confidence: 0.85,
-  };
+  return { x: newX, y: newY };
 }
 
 /**
- * Fine-alignment mikro (±8 px) pada kotak JAWABAN yang sudah di-warp di FULL_CANVAS,
- * dengan mencari garis border kiri/kanan/atas/bawah kotak JAWABAN agar pusat bulatan tepat.
+ * Memperhalus 4 sudut kotak JAWABAN langsung terhadap garis bingkai pada inkMask.
+ * searchY dibatasi ±4.5% tinggi kotak agar tidak pernah melompat naik ke garis header "JAWABAN" (jarak ~8.3%).
  */
-function refineFullJawabanOffset(imgData, isBlueForm) {
-  const { data, width: w, height: h } = imgData;
-  const jx0 = Math.round(FULL_REF.x0 + FULL_JAWABAN_BOX.u0 * FULL_REF.w);
-  const jx1 = Math.round(FULL_REF.x0 + FULL_JAWABAN_BOX.u1 * FULL_REF.w);
-  const jy0 = Math.round(FULL_REF.y0 + FULL_JAWABAN_BOX.v0 * FULL_REF.h);
-  const jy1 = Math.round(FULL_REF.y0 + FULL_JAWABAN_BOX.v1 * FULL_REF.h);
+function refineJawabanQuadOnMask(inkMask, w, h, cornersNorm) {
+  const pts = cornersNorm.map((p) => ({ x: p.x * w, y: p.y * h }));
+  const boxH = Math.hypot(pts[3].x - pts[0].x, pts[3].y - pts[0].y);
+  const boxW = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+  if (boxH < 25 || boxW < 80) return cornersNorm;
 
-  const isBorderPx = (x, y) => {
-    if (x < 0 || x >= w || y < 0 || y >= h) return false;
-    const i = (y * w + x) * 4;
-    if (isBlueForm) return (data[i + 2] - data[i]) > 24 && data[i + 2] > 95 && data[i] < 190;
-    const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-    return lum < 145;
+  const searchY = Math.max(3, Math.round(boxH * 0.045));
+
+  const refineHStrip = (pStart, pEnd, frac0, frac1) => {
+    let bestDy = 0, bestScore = -1;
+    const steps = 60;
+    for (let dy = -searchY; dy <= searchY; dy++) {
+      let cnt = 0;
+      for (let s = 0; s <= steps; s++) {
+        const t = frac0 + (s / steps) * (frac1 - frac0);
+        const x = Math.round(pStart.x + t * (pEnd.x - pStart.x));
+        const y = Math.round(pStart.y + t * (pEnd.y - pStart.y) + dy);
+        if (x >= 1 && x < w - 1 && y >= 1 && y < h - 1) {
+          if (inkMask[y * w + x] || inkMask[(y - 1) * w + x] || inkMask[(y + 1) * w + x]) cnt++;
+        }
+      }
+      const score = cnt * (1 - Math.abs(dy) / (searchY + 1) * 0.08);
+      if (score > bestScore) { bestScore = score; bestDy = dy; }
+    }
+    return bestScore >= steps * 0.48 ? bestDy : 0;
   };
 
-  let bestDy = 0, bestYScore = -1;
-  for (let dy = -8; dy <= 8; dy++) {
-    let score = 0;
-    for (let x = jx0 + 30; x < jx1 - 30; x += 4) {
-      if (isBorderPx(x, jy0 + dy)) score++;
-      if (isBorderPx(x, jy1 + dy)) score++;
-    }
-    if (score > bestYScore) {
-      bestYScore = score;
-      bestDy = dy;
-    }
-  }
+  const dyTL = refineHStrip(pts[0], pts[1], 0.06, 0.38);
+  const dyTR = refineHStrip(pts[0], pts[1], 0.62, 0.94);
+  const dyBL = refineHStrip(pts[3], pts[2], 0.06, 0.38);
+  const dyBR = refineHStrip(pts[3], pts[2], 0.62, 0.94);
 
-  let bestDx = 0, bestXScore = -1;
-  for (let dx = -8; dx <= 8; dx++) {
-    let score = 0;
-    for (let y = jy0 + 15; y < jy1 - 15; y += 3) {
-      if (isBorderPx(jx0 + dx, y)) score++;
-      if (isBorderPx(jx1 + dx, y)) score++;
-    }
-    if (score > bestXScore) {
-      bestXScore = score;
-      bestDx = dx;
-    }
-  }
+  pts[0].y += dyTL;
+  pts[1].y += dyTR;
+  pts[3].y += dyBL;
+  pts[2].y += dyBR;
 
-  // Hanya terapkan jika garis border memang terlihat kuat
-  return {
-    dx: bestXScore > 30 ? bestDx : 0,
-    dy: bestYScore > 60 ? bestDy : 0,
-  };
+  return pts.map((p) => ({ x: p.x / w, y: p.y / h }));
 }
 
 /**
- * Menghitung skor kehitaman sebuah bulatan pada posisi (cx, cy, r).
- * Memakai Blue-channel drop-out pada LJK biru sehingga cetakan lingkaran/huruf biru nyaris tak terdeteksi,
- * sementara arsiran pensil 2B atau pulpen hitam menghasilkan skor sangat tinggi.
+ * Mendeteksi bingkai kotak JAWABAN (1-50) pada foto close-up kamera HP
+ * dengan rasio berapapun (4:3, 16:9, portrait, maupun crop landscape).
+ * Mencari pasangan garis horizontal (top & bottom) yang jaraknya konsisten dengan rasio 3.37:1
+ * dan mengandung pola kepadatan bulatan 10 baris di dalamnya.
+ */
+function detectJawabanBoxCloseUp(inkMask, w, h) {
+  // 1. Cari semua garis horizontal panjang (mendukung kemiringan hingga ±6° dengan pita proyeksi 3px)
+  const minRunRatio = 0.42;
+  const hStrength = new Float32Array(h);
+  const hLeft = new Int32Array(h);
+  const hRight = new Int32Array(h);
+
+  for (let y = 3; y < h - 3; y++) {
+    let bestRun = 0, curRun = 0, runStart = 0;
+    let bestL = 0, bestR = 0;
+    let gap = 0;
+    for (let x = 2; x < w - 2; x++) {
+      const hit =
+        inkMask[y * w + x] ||
+        inkMask[(y - 1) * w + x] ||
+        inkMask[(y + 1) * w + x] ||
+        inkMask[(y - 2) * w + x] ||
+        inkMask[(y + 2) * w + x];
+      if (hit) {
+        if (curRun === 0) runStart = x;
+        curRun += 1 + gap;
+        gap = 0;
+        if (curRun > bestRun) {
+          bestRun = curRun;
+          bestL = runStart;
+          bestR = x;
+        }
+      } else {
+        gap++;
+        if (gap > 6) {
+          curRun = 0;
+          gap = 0;
+        }
+      }
+    }
+    if (bestRun >= w * minRunRatio) {
+      hStrength[y] = bestRun / w;
+      hLeft[y] = bestL;
+      hRight[y] = bestR;
+    }
+  }
+
+  // Non-maximum suppression untuk mendapatkan puncak-puncak garis horizontal
+  const hLines = [];
+  for (let y = 4; y < h - 4; y++) {
+    if (hStrength[y] <= 0) continue;
+    let isPeak = true;
+    for (let d = -4; d <= 4; d++) {
+      if (d !== 0 && hStrength[y + d] > hStrength[y]) { isPeak = false; break; }
+    }
+    if (isPeak && (hLines.length === 0 || y - hLines[hLines.length - 1].y > 6)) {
+      hLines.push({ y, strength: hStrength[y], left: hLeft[y], right: hRight[y] });
+    }
+  }
+
+  if (hLines.length < 2) return null;
+
+  // 2. Evaluasi setiap pasangan (topLine, botLine) untuk menemukan kotak JAWABAN terbaik (rasio W/H ≈ 3.37)
+  let bestCandidate = null;
+  let bestScore = -Infinity;
+
+  for (let i = 0; i < hLines.length; i++) {
+    for (let j = i + 1; j < hLines.length; j++) {
+      const top = hLines[i];
+      const bot = hLines[j];
+      const boxH = bot.y - top.y;
+      if (boxH < h * 0.14 || boxH > h * 0.92) continue;
+
+      // Cari garis vertikal kiri & kanan di antara top.y..bot.y
+      const vy0 = top.y + Math.round(boxH * 0.12);
+      const vy1 = bot.y - Math.round(boxH * 0.12);
+      const vSpan = vy1 - vy0;
+      if (vSpan < 20) continue;
+
+      const leftBound = Math.max(2, Math.min(top.left, bot.left) - 18);
+      const rightBound = Math.min(w - 3, Math.max(top.right, bot.right) + 18);
+
+      let lx = -1, lHits = 0;
+      for (let x = leftBound; x <= Math.min(w - 3, leftBound + Math.round(w * 0.14)); x++) {
+        let cnt = 0;
+        for (let y = vy0; y <= vy1; y++) {
+          if (inkMask[y * w + x] || inkMask[y * w + x - 1] || inkMask[y * w + x + 1]) cnt++;
+        }
+        if (cnt > lHits) { lHits = cnt; lx = x; }
+      }
+
+      let rx = -1, rHits = 0;
+      const rightStart = Math.max(2, rightBound - Math.round(w * 0.10));
+      for (let x = rightBound; x >= rightStart; x--) {
+        let cnt = 0;
+        let outsideCnt = 0;
+        for (let y = vy0; y <= vy1; y++) {
+          if (inkMask[y * w + x] || inkMask[y * w + x - 1] || inkMask[y * w + x + 1]) cnt++;
+          if (x + 5 < w && inkMask[y * w + x + 5]) outsideCnt++;
+        }
+        if (outsideCnt > vSpan * 0.25) continue;
+        if (cnt > rHits) { rHits = cnt; rx = x; }
+      }
+
+      const estL = lHits >= vSpan * 0.50 ? lx : Math.round((top.left + bot.left) / 2);
+      // Jika garis horizontal mencapai tepi kanan gambar (garis kanan terpotong), pakai right horizontal atau proyeksi 3.37*boxH
+      let estR;
+      if (rHits >= vSpan * 0.55) {
+        estR = rx;
+      } else if (Math.max(top.right, bot.right) >= w - 8) {
+        estR = Math.round(estL + boxH * 3.373);
+      } else {
+        estR = Math.round((top.right + bot.right) / 2);
+      }
+      const boxW = estR - estL;
+      if (boxW < w * 0.45) continue;
+
+      // Cek rasio aspek: kotak JAWABAN (tanpa header) ≈ 3.37, (dengan header) ≈ 3.11
+      const ratio = boxW / boxH;
+      if (ratio < 2.25 || ratio > 4.45) continue;
+
+      // Cek apakah ada garis header "JAWABAN" di atasnya (~8% tinggi kotak) -> bonus kuat bahwa top adalah garis soal!
+      let headerBonus = 0;
+      for (let k = 0; k < i; k++) {
+        const gapRatio = (top.y - hLines[k].y) / boxH;
+        if (gapRatio >= 0.05 && gapRatio <= 0.13) {
+          headerBonus = 22;
+          break;
+        }
+      }
+
+      // Cek pola 5-baris + gap tengah (v ≈ 0.51) + 5-baris di dalam kotak!
+      const midY = Math.round(top.y + boxH * 0.512);
+      let midInk = 0, rowInk = 0;
+      const sampleX0 = estL + Math.round(boxW * 0.05);
+      const sampleX1 = estR - Math.round(boxW * 0.04);
+      const sampleStep = Math.max(1, Math.round((sampleX1 - sampleX0) / 140));
+      let samples = 0;
+      for (let x = sampleX0; x <= sampleX1; x += sampleStep) {
+        samples++;
+        if (inkMask[midY * w + x]) midInk++;
+        const r3y = Math.round(top.y + boxH * 0.261);
+        const r8y = Math.round(top.y + boxH * 0.760);
+        if (inkMask[r3y * w + x] || inkMask[r8y * w + x]) rowInk++;
+      }
+      // Di tengah antara baris 5 & 6 harus relatif bersih, sementara baris 3 & 8 penuh lingkaran!
+      const gapClearBonus = ((rowInk - midInk) / Math.max(1, samples)) * 30;
+
+      const ratioPenalty = Math.abs(ratio - 3.373) * 28;
+      const edgeScore = ((lHits + rHits) / (2 * vSpan)) * 25 + (top.strength + bot.strength) * 20;
+      const totalScore = edgeScore + headerBonus + gapClearBonus - ratioPenalty;
+
+      if (totalScore > bestScore) {
+        bestScore = totalScore;
+        bestCandidate = {
+          tl: { x: estL, y: top.y },
+          tr: { x: estR, y: top.y },
+          br: { x: estR, y: bot.y },
+          bl: { x: estL, y: bot.y },
+          ratio,
+        };
+      }
+    }
+  }
+
+  if (!bestCandidate || bestScore < 20) return null;
+
+  // Perhalus kemiringan 4 sudut secara independen (kiri vs kanan)
+  const refined = refineJawabanQuadOnMask(inkMask, w, h, [
+    { x: bestCandidate.tl.x / w, y: bestCandidate.tl.y / h },
+    { x: bestCandidate.tr.x / w, y: bestCandidate.tr.y / h },
+    { x: bestCandidate.br.x / w, y: bestCandidate.br.y / h },
+    { x: bestCandidate.bl.x / w, y: bestCandidate.bl.y / h },
+  ]);
+
+  return {
+    corners: refined,
+    confidence: Math.min(0.95, Math.max(0.65, bestScore / 80)),
+  };
+}
+
+// ============================================================================
+// Auto-Snap Grid Alignment di dalam Kanvas Kotak JAWABAN (1100 x 326)
+// ============================================================================
+
+/**
+ * Melakukan penyelarasan presisi (Auto-Snap) terhadap posisi 25 kolom bulatan A-E
+ * dan 10 baris bulatan langsung dari ImageData kotak JAWABAN yang sudah di-warp.
+ *
+ * Sangat efektif mengatasi:
+ * - Tepi kanan LJK yang sedikit terpotong di foto HP (seperti ljk-foto-hp.jpeg)
+ * - Distorsi trapesium ringan dari lensa kamera HP
+ * - Pergeseran beberapa piksel saat guru memfoto kotak jawaban tanpa fiducial atas
+ */
+function autoSnapJawabanLayout(jawImgData) {
+  const { width: w, height: h } = jawImgData;
+  const ink = buildAdaptiveInkMask(jawImgData, 14, 0.09, 10);
+
+  // 1. Profil energi vertikal (Y) di sisi kiri (x=50..500) dan sisi kanan (x=550..1050)
+  // untuk mengoreksi offset Y sekaligus sisa kemiringan (tilt) antar kolom 1..5!
+  const yProfileLeft = new Float32Array(h);
+  const yProfileRight = new Float32Array(h);
+  for (let y = 8; y < h - 8; y++) {
+    let sumL = 0, sumR = 0;
+    const rowOff = y * w;
+    for (let x = 50; x < 520; x++) sumL += ink[rowOff + x];
+    for (let x = 550; x < w - 30; x++) sumR += ink[rowOff + x];
+    yProfileLeft[y] = sumL / 470;
+    yProfileRight[y] = sumR / Math.max(1, w - 580);
+  }
+
+  const fitYParams = (profile) => {
+    let bestScore = -Infinity;
+    let bestDy = 0, bestScaleY = 1.0;
+    for (let sy = 0.94; sy <= 1.06; sy += 0.015) {
+      for (let dy = -16; dy <= 16; dy += 1.5) {
+        let score = 0;
+        for (let r = 0; r < JAWABAN_V_ROWS.length; r++) {
+          const cy = Math.round((JAWABAN_V_ROWS[r] - 0.5) * h * sy + h * 0.5 + dy);
+          if (cy < 6 || cy >= h - 6) { score -= 5; continue; }
+          // Energi lingkaran berada di pita [cy-7..cy+7]
+          let band = 0;
+          for (let d = -6; d <= 6; d++) band += profile[cy + d];
+          score += band;
+        }
+        // Penalti jika gap tengah (v ≈ 0.512) malah mengenai baris bulatan!
+        const gapY = Math.round((0.512 - 0.5) * h * sy + h * 0.5 + dy);
+        if (gapY >= 4 && gapY < h - 4) {
+          let gapInk = 0;
+          for (let d = -3; d <= 3; d++) gapInk += profile[gapY + d];
+          score -= gapInk * 2.2;
+        }
+        // Preferensi halus ke nilai nominal (mencegah drift liar)
+        score -= (Math.abs(dy) * 0.015 + Math.abs(sy - 1) * 1.2);
+        if (score > bestScore) {
+          bestScore = score;
+          bestDy = dy;
+          bestScaleY = sy;
+        }
+      }
+    }
+    return { dy: bestDy, scaleY: bestScaleY };
+  };
+
+  const fitL = fitYParams(yProfileLeft);
+  const fitR = fitYParams(yProfileRight);
+
+  // 2. Profil energi horizontal (X) di sepanjang 10 baris bulatan untuk mengunci 25 kolom A-E (dx, scaleX)
+  const xProfile = new Float32Array(w);
+  for (let r = 0; r < JAWABAN_V_ROWS.length; r++) {
+    const cyAvg = Math.round(JAWABAN_V_ROWS[r] * h + (fitL.dy + fitR.dy) * 0.5);
+    const y0 = Math.max(4, cyAvg - 8);
+    const y1 = Math.min(h - 5, cyAvg + 8);
+    for (let y = y0; y <= y1; y++) {
+      const rowOff = y * w;
+      for (let x = 20; x < w - 10; x++) {
+        xProfile[x] += ink[rowOff + x];
+      }
+    }
+  }
+
+  // Daftar 25 koordinat u ideal + 4 celah antar-grup (di mana TIDAK boleh ada bulatan!)
+  const allU = JAWABAN_U_GROUPS.flat();
+  const interGroupGapU = [0.205, 0.405, 0.605, 0.805];
+
+  let bestXScore = -Infinity;
+  let bestDx = 0;
+  let bestScaleX = 1.0;
+
+  for (let sx = 0.90; sx <= 1.12; sx += 0.008) {
+    for (let dx = -34; dx <= 34; dx += 1.5) {
+      let score = 0;
+      let validCols = 0;
+      for (let c = 0; c < allU.length; c++) {
+        const cx = Math.round(allU[c] * w * sx + dx);
+        if (cx < 8 || cx >= w - 8) continue;
+        validCols++;
+        let sum = 0;
+        for (let d = -5; d <= 5; d++) sum += xProfile[cx + d];
+        score += sum;
+      }
+      if (validCols < 20) continue;
+      score /= validCols;
+
+      // Kurangi jika celah antar-grup terkena kolom bulatan
+      let gapPenalty = 0;
+      for (const gu of interGroupGapU) {
+        const gx = Math.round(gu * w * sx + dx);
+        if (gx >= 6 && gx < w - 6) {
+          for (let d = -4; d <= 4; d++) gapPenalty += xProfile[gx + d];
+        }
+      }
+      score -= (gapPenalty / interGroupGapU.length) * 0.65;
+      // Prior halus mendekati nominal
+      score -= Math.abs(dx) * 0.4 + Math.abs(sx - 1) * 40;
+
+      if (score > bestXScore) {
+        bestXScore = score;
+        bestDx = dx;
+        bestScaleX = sx;
+      }
+    }
+  }
+
+  // Bangun layout bulatan 50 soal yang sudah terkunci presisi!
+  const baseLayout = getJawabanBoxBubbles(w, h);
+  const adjustedLayout = baseLayout.map((q) => {
+    const rowIdx = (q.number - 1) % 10;
+    const baseV = JAWABAN_V_ROWS[rowIdx];
+
+    const bubbles = q.bubbles.map((b, optIdx) => {
+      const baseU = JAWABAN_U_GROUPS[Math.floor((q.number - 1) / 10)][optIdx];
+      const cx = baseU * w * bestScaleX + bestDx;
+      // Interpolasi linear parameter Y antara kiri (u=0.2) dan kanan (u=0.8) untuk mengoreksi kemiringan sisa!
+      const t = Math.max(0, Math.min(1, (baseU - 0.16) / 0.68));
+      const dy = fitL.dy * (1 - t) + fitR.dy * t;
+      const sy = fitL.scaleY * (1 - t) + fitR.scaleY * t;
+      const cy = (baseV - 0.5) * h * sy + h * 0.5 + dy;
+      return {
+        option: b.option,
+        cx,
+        cy,
+        r: b.r * Math.min(bestScaleX, sy),
+      };
+    });
+    return { number: q.number, bubbles };
+  });
+
+  return {
+    layout: adjustedLayout,
+    snapInfo: {
+      dx: bestDx,
+      scaleX: bestScaleX,
+      dyL: fitL.dy,
+      dyR: fitR.dy,
+    },
+  };
+}
+
+// ============================================================================
+// Pembacaan Bulatan (Invarian Bayangan + Blue-Channel Drop-Out)
+// ============================================================================
+
+/**
+ * Menghitung skor kehitaman bulatan pada (cx, cy, r).
+ * Menggunakan kontras proporsional terhadap latar belakang lokal (bgLocal),
+ * sehingga tetap sangat akurat di area bayangan gelap foto HP (bgLocal ~100) maupun scanner terang (bgLocal ~245)!
  */
 function scoreBubble(imgData, cx, cy, r, isBlueForm) {
   const { data, width: w, height: h } = imgData;
   const pxVal = (x, y) => {
     const i = (y * w + x) * 4;
     if (isBlueForm) {
-      // Blue-dominant channel: tinta cetak biru hampir secerah kertas putih, pensil 2B sangat gelap!
-      return data[i + 2] * 0.74 + data[i + 1] * 0.18 + data[i] * 0.08;
+      // Blue-dominant channel: tinta cetak biru hampir secerah kertas, arsiran pensil 2B gelap tajam
+      return data[i + 2] * 0.72 + data[i + 1] * 0.18 + data[i] * 0.10;
     }
     return data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114;
   };
 
-  // 1. Estimasi kecerahan kertas lokal di sekitar bulatan (ring 1.35*r .. 1.85*r)
-  // Ambil persentil ke-75 agar kebal terhadap angka nomor soal / garis di sebelahnya.
+  // 1. Estimasi kecerahan kertas lokal di sekitar bulatan (persentil ke-80 pada ring 1.35r..1.9r)
   const bgSamples = [];
   const bgR1 = Math.max(4, r * 1.35);
-  const bgR2 = Math.max(6, r * 1.85);
+  const bgR2 = Math.max(6, r * 1.90);
   const bgStep = Math.max(1, Math.round(r * 0.3));
   const xMinBg = Math.max(0, Math.floor(cx - bgR2));
   const xMaxBg = Math.min(w - 1, Math.ceil(cx + bgR2));
@@ -744,10 +1050,10 @@ function scoreBubble(imgData, cx, cy, r, isBlueForm) {
     }
   }
   bgSamples.sort((a, b) => a - b);
-  const localBg = bgSamples.length ? bgSamples[Math.floor(bgSamples.length * 0.78)] : 240;
+  const localBg = bgSamples.length ? bgSamples[Math.floor(bgSamples.length * 0.80)] : 220;
 
-  // 2. Sampel bagian dalam bulatan (radius 0.68 * r agar fokus pada isi arsiran, bukan tepi lingkaran)
-  const innerR = Math.max(2.5, r * 0.68);
+  // 2. Sampel inti dalam bulatan (radius 0.66 * r)
+  const innerR = Math.max(2.5, r * 0.66);
   const innerR2 = innerR * innerR;
   const xMin = Math.max(0, Math.floor(cx - innerR));
   const xMax = Math.min(w - 1, Math.ceil(cx + innerR));
@@ -757,7 +1063,9 @@ function scoreBubble(imgData, cx, cy, r, isBlueForm) {
   let sumVal = 0;
   let darkCount = 0;
   let total = 0;
-  const darkCutoff = Math.max(35, localBg - (isBlueForm ? 42 : 48));
+  // Ambang gelap PROPORSIONAL terhadap localBg -> kebal bayangan gelap foto HP!
+  const relCutoffFactor = isBlueForm ? 0.81 : 0.78;
+  const darkCutoff = Math.min(localBg - 16, localBg * relCutoffFactor);
 
   for (let y = yMin; y <= yMax; y++) {
     const dy = y - cy;
@@ -774,27 +1082,25 @@ function scoreBubble(imgData, cx, cy, r, isBlueForm) {
 
   if (total === 0) return 0;
   const innerMean = sumVal / total;
-  const contrastDarkness = Math.max(0, Math.min(1, (localBg - innerMean) / Math.max(90, localBg * 0.85)));
+  // Rasio kontras ternormalisasi terhadap kecerahan lokal (bekerja baik pada localBg=90 maupun localBg=250)
+  const contrastDarkness = Math.max(0, Math.min(1, (localBg - innerMean) / Math.max(45, localBg * 0.72)));
   const darkFraction = darkCount / total;
 
   return 0.55 * contrastDarkness + 0.45 * darkFraction;
 }
 
-/**
- * Memproses gambar LJK secara penuh:
- * 1. Warp perspektif sesuai 4 sudut
- * 2. Fine-alignment (untuk mode full)
- * 3. Membaca 1..questionCount jawaban (A-E), mendeteksi tunggal/kosong/ganda
- * 4. Jika mode 'full', membaca Nama Peserta, Nomor Peserta, dan Paket Soal
- * 5. Menghasilkan kanvas potongan kotak JAWABAN yang bersih untuk overlay hasil
- */
+// ============================================================================
+// Pipeline Utama OMR
+// ============================================================================
+
 export function processLJK(sourceCanvas, options = {}) {
   const {
     mode = 'full',
     cornersNorm = DEFAULT_CORNERS[mode],
     questionCount = MAX_QUESTIONS,
-    sensitivity = 0.50, // 0.15 (ketat/arsiran tebal) .. 0.85 (sensitif/arsiran tipis)
+    sensitivity = 0.50,
     isBlueFormOverride = null,
+    enableAutoSnap = true,
   } = options;
 
   const srcW = sourceCanvas.width;
@@ -810,12 +1116,10 @@ export function processLJK(sourceCanvas, options = {}) {
     y: p.y * srcH,
   }));
 
-  let warpedCanvas = document.createElement('canvas');
-  let warpedImgData;
-  let questionsLayout;
-  let jawabanCropCanvas = document.createElement('canvas');
-  let jawabanCropLayout;
+  const warpedCanvas = document.createElement('canvas');
+  const jawabanCropCanvas = document.createElement('canvas');
   let identity = { name: '', participantNo: '', packet: '' };
+  let jawImgData;
 
   if (mode === 'full') {
     warpedCanvas.width = FULL_CANVAS.width;
@@ -826,19 +1130,13 @@ export function processLJK(sourceCanvas, options = {}) {
       { x: FULL_REF.x0 + FULL_REF.w, y: FULL_REF.y0 + FULL_REF.h },
       { x: FULL_REF.x0, y: FULL_REF.y0 + FULL_REF.h },
     ];
-    warpedImgData = warpPerspective(srcImageData, FULL_CANVAS.width, FULL_CANVAS.height, dstQuad, srcQuad);
-    const wCtx = warpedCanvas.getContext('2d');
-    wCtx.putImageData(warpedImgData, 0, 0);
-
-    // Fine-align kotak JAWABAN
-    const { dx, dy } = refineFullJawabanOffset(warpedImgData, isBlueForm);
-    const fullLayout = getFullCanvasJawabanBubbles(dx, dy);
-    questionsLayout = fullLayout.questions;
+    const warpedImgData = warpPerspective(srcImageData, FULL_CANVAS.width, FULL_CANVAS.height, dstQuad, srcQuad);
+    warpedCanvas.getContext('2d').putImageData(warpedImgData, 0, 0);
 
     // Baca identitas siswa (Nama, Nomor Peserta, Paket Soal) dari LJK utuh
     identity = readStudentIdentity(warpedImgData, isBlueForm, sensitivity);
 
-    // Buat potongan kotak JAWABAN beresolusi tinggi langsung dari gambar sumber untuk tampilan overlay yang tajam!
+    // Potong kotak JAWABAN beresolusi tinggi langsung dari gambar sumber
     const Href = computeHomography(
       [
         { x: 0, y: 0 },
@@ -848,13 +1146,11 @@ export function processLJK(sourceCanvas, options = {}) {
       ],
       srcQuad
     );
-    const du = dx / FULL_REF.w;
-    const dv = dy / FULL_REF.h;
     const jawSrcQuad = [
-      applyHomography(Href, FULL_JAWABAN_BOX.u0 + du, FULL_JAWABAN_BOX.v0 + dv),
-      applyHomography(Href, FULL_JAWABAN_BOX.u1 + du, FULL_JAWABAN_BOX.v0 + dv),
-      applyHomography(Href, FULL_JAWABAN_BOX.u1 + du, FULL_JAWABAN_BOX.v1 + dv),
-      applyHomography(Href, FULL_JAWABAN_BOX.u0 + du, FULL_JAWABAN_BOX.v1 + dv),
+      applyHomography(Href, FULL_JAWABAN_BOX.u0, FULL_JAWABAN_BOX.v0),
+      applyHomography(Href, FULL_JAWABAN_BOX.u1, FULL_JAWABAN_BOX.v0),
+      applyHomography(Href, FULL_JAWABAN_BOX.u1, FULL_JAWABAN_BOX.v1),
+      applyHomography(Href, FULL_JAWABAN_BOX.u0, FULL_JAWABAN_BOX.v1),
     ];
     const jawDstQuad = [
       { x: 0, y: 0 },
@@ -862,7 +1158,7 @@ export function processLJK(sourceCanvas, options = {}) {
       { x: JAWABAN_CANVAS.width, y: JAWABAN_CANVAS.height },
       { x: 0, y: JAWABAN_CANVAS.height },
     ];
-    const jawImgData = warpPerspective(
+    jawImgData = warpPerspective(
       srcImageData,
       JAWABAN_CANVAS.width,
       JAWABAN_CANVAS.height,
@@ -872,29 +1168,15 @@ export function processLJK(sourceCanvas, options = {}) {
     jawabanCropCanvas.width = JAWABAN_CANVAS.width;
     jawabanCropCanvas.height = JAWABAN_CANVAS.height;
     jawabanCropCanvas.getContext('2d').putImageData(jawImgData, 0, 0);
-
-    // Gunakan jawImgData beresolusi lebih tinggi (1100x326) untuk membaca 50 soal agar akurasi maksimal!
-    jawabanCropLayout = getJawabanBoxBubbles(JAWABAN_CANVAS.width, JAWABAN_CANVAS.height);
-    const answers = readAnswersFromImageData(jawImgData, jawabanCropLayout, questionCount, isBlueForm, sensitivity);
-
-    return {
-      mode,
-      isBlueForm,
-      warpedCanvas,
-      jawabanCanvas: jawabanCropCanvas,
-      jawabanLayout: jawabanCropLayout,
-      answers,
-      identity,
-    };
   } else {
-    // Mode 'jawaban' langsung ke kanvas JAWABAN (1100 x 326)
+    // Mode 'jawaban': langsung warp 4 sudut kotak JAWABAN ke kanvas 1100 x 326
     const dstQuad = [
       { x: 0, y: 0 },
       { x: JAWABAN_CANVAS.width, y: 0 },
       { x: JAWABAN_CANVAS.width, y: JAWABAN_CANVAS.height },
       { x: 0, y: JAWABAN_CANVAS.height },
     ];
-    const jawImgData = warpPerspective(
+    jawImgData = warpPerspective(
       srcImageData,
       JAWABAN_CANVAS.width,
       JAWABAN_CANVAS.height,
@@ -904,38 +1186,37 @@ export function processLJK(sourceCanvas, options = {}) {
     jawabanCropCanvas.width = JAWABAN_CANVAS.width;
     jawabanCropCanvas.height = JAWABAN_CANVAS.height;
     jawabanCropCanvas.getContext('2d').putImageData(jawImgData, 0, 0);
-
-    jawabanCropLayout = getJawabanBoxBubbles(JAWABAN_CANVAS.width, JAWABAN_CANVAS.height);
-    const answers = readAnswersFromImageData(jawImgData, jawabanCropLayout, questionCount, isBlueForm, sensitivity);
-
-    return {
-      mode,
-      isBlueForm,
-      warpedCanvas: jawabanCropCanvas,
-      jawabanCanvas: jawabanCropCanvas,
-      jawabanLayout: jawabanCropLayout,
-      answers,
-      identity,
-    };
   }
+
+  // Auto-Snap Grid 25x10 untuk mengunci pusat bulatan secara presisi (atasi perspektif / tepi terpotong!)
+  const jawabanCropLayout = enableAutoSnap
+    ? autoSnapJawabanLayout(jawImgData).layout
+    : getJawabanBoxBubbles(JAWABAN_CANVAS.width, JAWABAN_CANVAS.height);
+
+  const answers = readAnswersFromImageData(jawImgData, jawabanCropLayout, questionCount, isBlueForm, sensitivity);
+
+  return {
+    mode,
+    isBlueForm,
+    warpedCanvas: mode === 'full' ? warpedCanvas : jawabanCropCanvas,
+    jawabanCanvas: jawabanCropCanvas,
+    jawabanLayout: jawabanCropLayout,
+    answers,
+    identity,
+  };
 }
 
-/**
- * Membaca seluruh jawaban 1..questionCount dari ImageData kotak JAWABAN.
- */
 function readAnswersFromImageData(imgData, questionsLayout, questionCount, isBlueForm, sensitivity) {
   const count = Math.min(questionCount, questionsLayout.length);
-  // Kalibrasi ambang berdasarkan sensitivity (0.15 = ketat, 0.50 = seimbang, 0.85 = sangat sensitif)
   const s = Math.max(0.1, Math.min(0.9, sensitivity));
-  const absThresh = (isBlueForm ? 0.30 : 0.36) - (s - 0.5) * 0.24;
-  const relThresh = (isBlueForm ? 0.14 : 0.16) - (s - 0.5) * 0.12;
+  const absThresh = (isBlueForm ? 0.25 : 0.30) - (s - 0.5) * 0.20;
+  const relThresh = (isBlueForm ? 0.12 : 0.14) - (s - 0.5) * 0.10;
 
   const results = [];
   for (let i = 0; i < count; i++) {
     const q = questionsLayout[i];
     const rawScores = q.bubbles.map((b) => scoreBubble(imgData, b.cx, b.cy, b.r, isBlueForm));
 
-    // Baseline kosong = rata-rata 3 opsi paling terang pada baris soal ini
     const sorted = [...rawScores].sort((a, b) => a - b);
     const baseline = (sorted[0] + sorted[1] + sorted[2]) / 3;
     const netScores = rawScores.map((sc) => Math.max(0, sc - baseline));
@@ -944,7 +1225,6 @@ function readAnswersFromImageData(imgData, questionsLayout, questionCount, isBlu
     const markedIndices = [];
     for (let opt = 0; opt < 5; opt++) {
       if (rawScores[opt] >= absThresh && netScores[opt] >= relThresh) {
-        // Saring noda penghapus ringan jika ada bulatan lain yang jauh lebih gelap
         if (netScores[opt] >= maxNet * 0.58) {
           markedIndices.push(opt);
         }
@@ -952,7 +1232,7 @@ function readAnswersFromImageData(imgData, questionsLayout, questionCount, isBlu
     }
 
     let selected = '';
-    let status = 'blank'; // 'single' | 'blank' | 'multiple'
+    let status = 'blank';
     if (markedIndices.length === 1) {
       selected = OPTIONS[markedIndices[0]];
       status = 'single';
@@ -968,30 +1248,33 @@ function readAnswersFromImageData(imgData, questionsLayout, questionCount, isBlu
       readStatus: status,
       scores: rawScores,
       netScores,
-      confidence: markedIndices.length === 1 ? Math.min(1, maxNet / Math.max(0.15, relThresh * 2.2)) : 0,
+      confidence: markedIndices.length === 1 ? Math.min(1, maxNet / Math.max(0.14, relThresh * 2.1)) : 0,
     });
   }
 
   return results;
 }
 
-/**
- * Membaca Nama Peserta (20x26), Nomor Peserta (9x10), dan Paket Soal (2x10)
- * dari kanvas LJK utuh yang sudah di-warp.
- */
 function readStudentIdentity(imgData, isBlueForm, sensitivity) {
   const s = Math.max(0.1, Math.min(0.9, sensitivity));
-  const absThresh = (isBlueForm ? 0.28 : 0.34) - (s - 0.5) * 0.22;
-  const relThresh = (isBlueForm ? 0.13 : 0.15) - (s - 0.5) * 0.10;
+  const absThresh = (isBlueForm ? 0.28 : 0.34) - (s - 0.5) * 0.18;
+  const relThresh = (isBlueForm ? 0.14 : 0.16) - (s - 0.5) * 0.09;
 
   const readColumn = (cx, yList, r, labels) => {
     const scores = yList.map((cy) => scoreBubble(imgData, cx, cy, r, isBlueForm));
     const sorted = [...scores].sort((a, b) => a - b);
-    // Ambil median sebagai baseline kosong kolom
-    const baseline = sorted[Math.floor(sorted.length * 0.45)];
+    const colMedian = sorted[Math.floor(sorted.length * 0.50)];
     let bestIdx = -1;
     let bestNet = 0;
     for (let i = 0; i < scores.length; i++) {
+      // Gunakan baseline lokal (±2 tetangga vertikal) agar perbatasan bayangan di tengah kolom tidak jadi false positive
+      const neighbors = [];
+      for (let d = -2; d <= 2; d++) {
+        if (d !== 0 && i + d >= 0 && i + d < scores.length) neighbors.push(scores[i + d]);
+      }
+      neighbors.sort((a, b) => a - b);
+      const localBase = neighbors.length ? neighbors[Math.floor(neighbors.length / 2)] : colMedian;
+      const baseline = Math.max(colMedian, localBase);
       const net = scores[i] - baseline;
       if (scores[i] >= absThresh && net >= relThresh && net > bestNet) {
         bestNet = net;
@@ -1061,9 +1344,6 @@ function readStudentIdentity(imgData, isBlueForm, sensitivity) {
   return { name, participantNo, packet };
 }
 
-/**
- * Menilai hasil pembacaan jawaban terhadap Kunci Jawaban ujian.
- */
 export function gradeAnswers(readAnswers, answerKey, scoring = { correct: 2, wrong: 0, blank: 0, useScale100: true }) {
   const total = Math.min(readAnswers.length, answerKey.length);
   let correct = 0;
@@ -1076,7 +1356,7 @@ export function gradeAnswers(readAnswers, answerKey, scoring = { correct: 2, wro
   for (let i = 0; i < total; i++) {
     const ans = readAnswers[i];
     const key = (answerKey[i] || '').toUpperCase();
-    let grade = 'unkeyed'; // 'correct' | 'wrong' | 'blank' | 'multiple' | 'unkeyed'
+    let grade = 'unkeyed';
 
     if (key) {
       keyedCount++;
@@ -1131,9 +1411,6 @@ export function gradeAnswers(readAnswers, answerKey, scoring = { correct: 2, wro
   };
 }
 
-/**
- * Menggambar anotasi hasil koreksi (lingkaran hijau/merah/oranye/kunci) di atas kanvas kotak JAWABAN.
- */
 export function renderGradedOverlay(jawabanCanvas, jawabanLayout, gradedDetails) {
   const out = document.createElement('canvas');
   out.width = jawabanCanvas.width;
@@ -1147,7 +1424,6 @@ export function renderGradedOverlay(jawabanCanvas, jawabanLayout, gradedDetails)
     const keyIdx = OPTIONS.indexOf(det.key);
     const selList = det.selected ? det.selected.split(',') : [];
 
-    // Gambar tanda kunci jawaban benar jika siswa salah / kosong / ganda
     if (keyIdx >= 0 && det.grade !== 'correct' && det.grade !== 'unkeyed') {
       const kb = layout.bubbles[keyIdx];
       ctx.save();
@@ -1162,7 +1438,6 @@ export function renderGradedOverlay(jawabanCanvas, jawabanLayout, gradedDetails)
       ctx.restore();
     }
 
-    // Gambar tanda pada pilihan siswa
     for (const sel of selList) {
       const idx = OPTIONS.indexOf(sel);
       if (idx < 0) continue;
@@ -1193,10 +1468,6 @@ export function renderGradedOverlay(jawabanCanvas, jawabanLayout, gradedDetails)
   return out;
 }
 
-/**
- * Membuat gambar simulasi LJK yang sudah diisi pensil 2B secara realistis di atas `ljk/ljk.png`
- * untuk keperluan demo & pengujian instan.
- */
 export async function generateSimulatedLJK(baseImageUrl, config = {}) {
   const img = await loadImage(baseImageUrl);
   const canvas = document.createElement('canvas');
@@ -1205,7 +1476,6 @@ export async function generateSimulatedLJK(baseImageUrl, config = {}) {
   const ctx = canvas.getContext('2d');
   ctx.drawImage(img, 0, 0);
 
-  // Koordinat 3 fiducial asli ljk/ljk.png (1654 x 2338)
   const tl = { x: 91.0, y: 146.0 };
   const tr = { x: 1566.0, y: 140.0 };
   const bl = { x: 91.0, y: 2066.0 };
@@ -1217,10 +1487,8 @@ export async function generateSimulatedLJK(baseImageUrl, config = {}) {
     y: tl.y + u * vy1 + v * vy2,
   });
 
-  // Fungsi menggambar arsiran pensil 2B realistis
   const drawPencilBubble = (cx, cy, r = 13.5) => {
     ctx.save();
-    // Lapisan grafit utama
     const grad = ctx.createRadialGradient(cx - 2, cy - 2, 1, cx, cy, r);
     grad.addColorStop(0, 'rgba(38, 38, 42, 0.94)');
     grad.addColorStop(0.75, 'rgba(52, 52, 58, 0.90)');
@@ -1240,7 +1508,6 @@ export async function generateSimulatedLJK(baseImageUrl, config = {}) {
     ctx.restore();
   };
 
-  // 1. Isi NAMA PESERTA
   const sampleName = (config.name || 'ANDI PRATAMA').toUpperCase().slice(0, 20);
   for (let c = 0; c < sampleName.length; c++) {
     const code = sampleName.charCodeAt(c) - 65;
@@ -1255,7 +1522,6 @@ export async function generateSimulatedLJK(baseImageUrl, config = {}) {
     drawPencilBubble(p.x, p.y, 13.5);
   }
 
-  // 2. Isi NOMOR PESERTA (9 digit)
   const sampleNopes = (config.participantNo || '120450187').replace(/\D/g, '').slice(0, 9);
   for (let c = 0; c < sampleNopes.length; c++) {
     const d = parseInt(sampleNopes[c], 10);
@@ -1268,7 +1534,6 @@ export async function generateSimulatedLJK(baseImageUrl, config = {}) {
     drawPencilBubble(p.x, p.y, 13.5);
   }
 
-  // 3. Isi PAKET SOAL (2 digit)
   const samplePaket = (config.packet || '01').replace(/\D/g, '').slice(0, 2);
   [FULL_PAKET_GRID.uFirst, FULL_PAKET_GRID.uLast].forEach((u, idx) => {
     const d = parseInt(samplePaket[idx], 10);
@@ -1280,7 +1545,6 @@ export async function generateSimulatedLJK(baseImageUrl, config = {}) {
     drawPencilBubble(p.x, p.y, 13.5);
   });
 
-  // 4. Isi JAWABAN 1..N
   const answerKey = config.answerKey || [];
   const questionCount = config.questionCount || 50;
   const jawBubbles = getJawabanBoxBubbles(1, 1);
@@ -1292,18 +1556,15 @@ export async function generateSimulatedLJK(baseImageUrl, config = {}) {
     if (config.exactAnswers && config.exactAnswers[q] !== undefined) {
       toMark = config.exactAnswers[q] ? config.exactAnswers[q].split(',') : [];
     } else {
-      // Simulasi realistis: ~82% benar, ~12% salah, ~4% kosong, ~2% ganda
       const roll = Math.random();
-      if (roll < 0.82) {
-        toMark = [key];
-      } else if (roll < 0.94) {
+      if (roll < 0.82) toMark = [key];
+      else if (roll < 0.94) {
         const others = OPTIONS.filter((o) => o !== key);
         toMark = [others[Math.floor(Math.random() * others.length)]];
-      } else if (roll < 0.98) {
-        toMark = []; // kosong
-      } else {
+      } else if (roll < 0.98) toMark = [];
+      else {
         const other = OPTIONS.find((o) => o !== key);
-        toMark = [key, other]; // ganda
+        toMark = [key, other];
       }
     }
 

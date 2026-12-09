@@ -894,11 +894,57 @@ function captureFromCamera() {
   const video = els.cameraVideo;
   if (!video.videoWidth || !video.videoHeight) return;
 
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  let sx = 0, sy = 0, sw = vw, sh = vh;
+
+  // Pada mode 'jawaban', potong tepat di sekitar bingkai panduan (guide-box) + margin 14%
+  // agar bagian atas LJK / meja tidak mengganggu deteksi bingkai kotak jawaban 1-50.
+  if (scanSession.mode === 'jawaban') {
+    const guideBox = els.cameraGuide.querySelector('.guide-box');
+    const vRect = video.getBoundingClientRect();
+    const gRect = guideBox?.getBoundingClientRect();
+    if (gRect && vRect.width > 0 && vRect.height > 0) {
+      // Hitung pemetaan object-fit: cover dari elemen <video> ke resolusi frame asli
+      const elemAspect = vRect.width / vRect.height;
+      const vidAspect = vw / vh;
+      let renderW, renderH, offsetX, offsetY;
+      if (vidAspect > elemAspect) {
+        renderH = vRect.height;
+        renderW = renderH * vidAspect;
+        offsetX = (renderW - vRect.width) / 2;
+        offsetY = 0;
+      } else {
+        renderW = vRect.width;
+        renderH = renderW / vidAspect;
+        offsetX = 0;
+        offsetY = (renderH - vRect.height) / 2;
+      }
+
+      const relX0 = (gRect.left - vRect.left + offsetX) / renderW;
+      const relY0 = (gRect.top - vRect.top + offsetY) / renderH;
+      const relX1 = (gRect.right - vRect.left + offsetX) / renderW;
+      const relY1 = (gRect.bottom - vRect.top + offsetY) / renderH;
+
+      const padX = (relX1 - relX0) * 0.10;
+      const padY = (relY1 - relY0) * 0.22;
+      const cx0 = Math.max(0, relX0 - padX);
+      const cy0 = Math.max(0, relY0 - padY);
+      const cx1 = Math.min(1, relX1 + padX);
+      const cy1 = Math.min(1, relY1 + padY);
+
+      sx = Math.round(cx0 * vw);
+      sy = Math.round(cy0 * vh);
+      sw = Math.max(200, Math.round((cx1 - cx0) * vw));
+      sh = Math.max(80, Math.round((cy1 - cy0) * vh));
+    }
+  }
+
   const canvas = document.createElement('canvas');
-  canvas.width = video.videoWidth;
-  canvas.height = video.videoHeight;
+  canvas.width = sw;
+  canvas.height = sh;
   const ctx = canvas.getContext('2d');
-  ctx.drawImage(video, 0, 0);
+  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, sw, sh);
 
   stopCamera();
   clearBatchQueue();
@@ -1046,6 +1092,7 @@ function autoDetectAndProcess() {
   const det = detectCornersAuto(scanSession.sourceCanvas, scanSession.mode);
   scanSession.corners = det.corners;
   scanSession.autoDetected = det.autoDetected;
+  scanSession.manualCorners = false;
   scanSession.detectMessage = det.message;
 
   els.detectStatusBadge.textContent = det.autoDetected ? 'Sudut Terdeteksi Otomatis' : 'Perlu Cek 4 Sudut';
@@ -1073,6 +1120,7 @@ function runOmrPipeline(populateIdentity = false) {
     questionCount: exam.questionCount,
     sensitivity: scanSession.sensitivity,
     isBlueFormOverride: scanSession.colorModeOverride,
+    enableAutoSnap: !scanSession.manualCorners,
   });
 
   scanSession.lastOmrResult = omr;
@@ -1247,6 +1295,7 @@ function setupCornerEditorEvents() {
     if (scanSession.draggingCornerIdx < 0 || !scanSession.corners) return;
     const p = getPointerNorm(e);
     scanSession.corners[scanSession.draggingCornerIdx] = p;
+    scanSession.manualCorners = true;
     drawCornerEditor();
 
     if (!scanSession.recomputeScheduled) {
