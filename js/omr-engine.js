@@ -491,68 +491,95 @@ function detectFullFiducials(imgData, isBlueForm) {
 
 /**
  * Menyempurnakan estimasi titik BR (u=1, v=1) jika foto memiliki kemiringan perspektif,
- * dengan mencari sudut kanan bawah garis bingkai kotak JAWABAN di dekat lokasi prediksi.
+ * dengan mencari tepi kanan serta PASANGAN garis horizontal (atas & bawah kotak JAWABAN)
+ * yang jaraknya tepat sesuai proporsi template (0.226 * tinggi fiducial).
+ * Pencocokan berpasangan mencegah detektor melompat ke garis kotak SALINLAH di bawahnya.
  */
 function refineBottomRightPerspective(mask, w, h, tl, tr, bl, brEst) {
   const vx1 = tr.x - tl.x, vy1 = tr.y - tl.y;
   const vx2 = bl.x - tl.x, vy2 = bl.y - tl.y;
 
-  // Prediksi lokasi sudut kanan-bawah kotak JAWABAN: u = 1.01627, v = 0.97818
-  const predX = tl.x + 1.01627 * vx1 + 0.97818 * vx2;
-  const predY = tl.y + 1.01627 * vy1 + 0.97818 * vy2;
+  // Prediksi sudut kanan-atas & kanan-bawah kotak JAWABAN:
+  // u = 1.016, vTop = 0.75162, vBot = 0.97767
+  const predRightX = tl.x + 1.016 * vx1 + 0.865 * vx2;
+  const predTopY = tl.y + 1.016 * vy1 + 0.75162 * vy2;
+  const predBotY = tl.y + 1.016 * vy1 + 0.97767 * vy2;
+  const expectedBoxH = predBotY - predTopY;
+  if (expectedBoxH < 30) return null;
 
-  const searchR = Math.round(w * 0.045);
-  const x0 = Math.max(4, Math.floor(predX - searchR));
-  const x1 = Math.min(w - 5, Math.ceil(predX + searchR));
-  const y0 = Math.max(4, Math.floor(predY - searchR));
-  const y1 = Math.min(h - 5, Math.ceil(predY + searchR));
-  if (x1 - x0 < 10 || y1 - y0 < 10) return null;
+  // Batas pencarian konservatif (±2.6% lebar/tinggi) agar tidak melompat ke fitur lain
+  const searchX = Math.max(8, Math.round(w * 0.028));
+  const searchY = Math.max(8, Math.round(expectedBoxH * 0.16));
 
-  // Cari garis vertikal terkuat (tepi kanan kotak JAWABAN, di atas predY)
-  let bestX = -1, bestXCnt = 0;
-  const vyStart = Math.max(4, Math.floor(predY - h * 0.14));
-  const vyEnd = Math.min(h - 5, Math.floor(predY - 3));
+  const x0 = Math.max(4, Math.floor(predRightX - searchX));
+  const x1 = Math.min(w - 5, Math.ceil(predRightX + searchX));
+  const vyStart = Math.max(4, Math.floor(predTopY + expectedBoxH * 0.12));
+  const vyEnd = Math.min(h - 5, Math.ceil(predBotY - expectedBoxH * 0.12));
+  if (x1 - x0 < 6 || vyEnd - vyStart < 20) return null;
+
+  // 1. Cari garis vertikal tepi kanan kotak JAWABAN
+  let bestX = -1, bestXScore = -1;
   for (let x = x0; x <= x1; x++) {
     let cnt = 0;
     for (let y = vyStart; y <= vyEnd; y++) {
       if (mask[y * w + x] || mask[y * w + x - 1] || mask[y * w + x + 1]) cnt++;
     }
-    if (cnt > bestXCnt) {
-      bestXCnt = cnt;
+    // Sedikit preferensi pada posisi yang dekat dengan prediksi affine untuk mencegah tie-break acak
+    const proxBonus = 1 - Math.abs(x - predRightX) / (searchX + 1) * 0.08;
+    const score = cnt * proxBonus;
+    if (score > bestXScore) {
+      bestXScore = score;
       bestX = x;
     }
   }
 
-  // Cari garis horizontal terkuat (tepi bawah kotak JAWABAN, di kiri predX)
-  let bestY = -1, bestYCnt = 0;
-  const hxStart = Math.max(4, Math.floor(predX - w * 0.22));
-  const hxEnd = Math.min(w - 5, Math.floor(predX - 3));
-  for (let y = y0; y <= y1; y++) {
+  const minVHits = (vyEnd - vyStart) * 0.55;
+  if (bestX < 0 || bestXScore < minVHits) return null;
+
+  // 2. Cari pasangan (dy) yang memaksimalkan garis horizontal ATAS + BAWAH kotak JAWABAN bersamaan
+  const hxStart = Math.max(4, Math.floor(bestX - w * 0.25));
+  const hxEnd = Math.min(w - 5, Math.floor(bestX - 4));
+  const hSpan = hxEnd - hxStart;
+  if (hSpan < 30) return null;
+
+  const countH = (y) => {
+    const yi = Math.round(y);
+    if (yi < 2 || yi >= h - 2) return 0;
     let cnt = 0;
     for (let x = hxStart; x <= hxEnd; x++) {
-      if (mask[y * w + x] || mask[(y - 1) * w + x] || mask[(y + 1) * w + x]) cnt++;
+      if (mask[yi * w + x] || mask[(yi - 1) * w + x] || mask[(yi + 1) * w + x]) cnt++;
     }
-    if (cnt > bestYCnt) {
-      bestYCnt = cnt;
-      bestY = y;
+    return cnt;
+  };
+
+  let bestDy = 0;
+  let bestPairScore = -1;
+  let bestTopHits = 0;
+  let bestBotHits = 0;
+  for (let dy = -searchY; dy <= searchY; dy++) {
+    const topHits = countH(predTopY + dy);
+    const botHits = countH(predBotY + dy);
+    // Keduanya (atas & bawah) harus kuat sekaligus!
+    const pairScore = Math.min(topHits, botHits) * 1.4 + (topHits + botHits) * 0.5;
+    const proxBonus = 1 - Math.abs(dy) / (searchY + 1) * 0.06;
+    if (pairScore * proxBonus > bestPairScore) {
+      bestPairScore = pairScore * proxBonus;
+      bestDy = dy;
+      bestTopHits = topHits;
+      bestBotHits = botHits;
     }
   }
 
-  const minVHits = Math.max(12, (vyEnd - vyStart) * 0.45);
-  const minHHits = Math.max(20, (hxEnd - hxStart) * 0.45);
-  if (bestX < 0 || bestY < 0 || bestXCnt < minVHits || bestYCnt < minHHits) {
+  const minHHits = hSpan * 0.50;
+  if (bestTopHits < minHHits || bestBotHits < minHHits) {
     return null;
   }
 
-  // Konversi offset sudut JAWABAN (1.01627, 0.97818) kembali ke sudut virtual BR (1, 1)
-  const dx = bestX - predX;
-  const dy = bestY - predY;
-  // Tolak jika lompatan terlalu ekstrem
-  if (Math.hypot(dx, dy) > searchR * 0.9) return null;
-
+  // Konversi pergeseran kotak JAWABAN (v ≈ 0.978) ke titik virtual BR (v = 1.0)
+  const dx = bestX - predRightX;
   return {
     x: brEst.x + dx,
-    y: brEst.y + dy,
+    y: brEst.y + bestDy / 0.978,
   };
 }
 

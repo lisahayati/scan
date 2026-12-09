@@ -1054,6 +1054,11 @@ function autoDetectAndProcess() {
   // Jika auto-deteksi ragu-ragu, buka panel kalibrasi 4 sudut secara otomatis
   els.calibrationDetails.open = !det.autoDetected;
 
+  const cStr = det.corners
+    .map((p, i) => `${['TL', 'TR', 'BR', 'BL'][i]}(${(p.x * 100).toFixed(1)}%,${(p.y * 100).toFixed(1)}%)`)
+    .join(' · ');
+  els.calibrationHint.innerHTML = `Seret pin <strong>TL</strong>, <strong>TR</strong>, <strong>BR</strong>, <strong>BL</strong> untuk koreksi real-time. <span class="muted-text">[${cStr}]</span>`;
+
   drawCornerEditor();
   runOmrPipeline(true);
 }
