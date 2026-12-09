@@ -1,18 +1,22 @@
 /**
  * Kontroler Utama Aplikasi PeriksaLJK
- * Menghubungkan Editor Kunci Jawaban, Mesin OMR (Kamera / Upload / Batch / Demo / Kalibrasi),
- * dan Rekap Nilai & Analisis Butir Soal (LocalStorage).
+ *
+ * Arsitektur Dual-Resolution OpenCV.js (WASM Web Worker):
+ * - Stream 1 (Low-Res ~460px): Live realtime tracking di kamera HP (~10-15 FPS)
+ *   dengan poligon overlay 4 sudut + stability lock + auto-capture tanpa upload!
+ * - Stream 2 (High-Res penuh): Pemrosesan presisi di OpenCV.js WASM Worker
+ *   (cv.warpPerspective 1464x434, Flat-Field Illumination Normalization, Auto-Snap 25x10).
+ * - Semua data ujian, kunci jawaban, dan rekap nilai tersimpan di LocalStorage (tanpa backend).
  */
 
 import { OPTIONS, MAX_QUESTIONS, DEFAULT_CORNERS } from './template.js';
 import {
-  detectCornersAuto,
-  processLJK,
   gradeAnswers,
   renderGradedOverlay,
   generateSimulatedLJK,
   loadImage,
 } from './omr-engine.js';
+import { cvClient } from './cv-client.js';
 import {
   loadState,
   saveState,
@@ -38,31 +42,46 @@ import {
 let state = loadState();
 
 const scanSession = {
-  mode: state.settings.scanMode || 'full', // 'full' | 'jawaban'
+  mode: state.settings.scanMode || 'jawaban', // 'jawaban' | 'full'
   sensitivity: Number(state.settings.sensitivity) || 0.5,
   autoSave: Boolean(state.settings.autoSave),
+  realtimeAutoScan: state.settings.realtimeAutoScan !== false,
   colorModeOverride: null, // null (auto) | true (blue) | false (bw)
   scanningForKey: false,
 
   sourceCanvas: null,
-  corners: null, // [{x,y} x 4] normalized
+  sourceLabel: '',
+  corners: null,
   autoDetected: false,
+  manualCorners: false,
   detectMessage: '',
 
   lastOmrResult: null,
-  currentAnswers: null, // array mutable hasil bacaan (bisa dikoreksi manual)
+  currentAnswers: null,
   lastGraded: null,
   savedCurrent: false,
+  processToken: 0,
 
-  // Kamera
+  // Kamera & Realtime Dual-Resolution Tracking
   stream: null,
+  videoTrack: null,
+  torchOn: false,
   facingMode: 'environment',
+  rtActive: false,
+  rtPausedForResult: false,
+  rtProcessingHighRes: false,
+  rtRafId: 0,
+  rtLastTrackTime: 0,
+  rtPrevCorners: null,
+  rtStableCount: 0,
+  rtLastDetectedCorners: null,
+  rtLowResCanvas: document.createElement('canvas'),
 
   // Batch upload
   batchFiles: [],
   batchIndex: -1,
 
-  // Drag sudut
+  // Drag sudut manual
   draggingCornerIdx: -1,
   recomputeScheduled: false,
 };
@@ -74,7 +93,6 @@ const scanSession = {
 const $ = (id) => document.getElementById(id);
 
 const els = {
-  // Header & tabs
   examSelect: $('exam-select'),
   btnEditExam: $('btn-edit-exam'),
   btnNewExam: $('btn-new-exam'),
@@ -97,6 +115,7 @@ const els = {
   btnGotoScan: $('btn-goto-scan'),
 
   // Tab 2: Scan & Periksa
+  cvEngineBadge: $('cv-engine-badge'),
   scanKeyBanner: $('scan-key-banner'),
   btnCancelScanKey: $('btn-cancel-scan-key'),
   segModeBtns: [...document.querySelectorAll('[data-scan-mode]')],
@@ -106,15 +125,32 @@ const els = {
   dropzone: $('dropzone'),
   chkAutoSave: $('chk-auto-save'),
 
+  // Kamera Realtime
   cameraPanel: $('camera-panel'),
+  cameraStage: $('camera-stage'),
   cameraVideo: $('camera-video'),
+  cameraOverlay: $('camera-overlay'),
   cameraGuide: $('camera-guide'),
   cameraGuideLabel: $('camera-guide-label'),
+  rtStatusDot: $('rt-status-dot'),
+  rtStatusText: $('rt-status-text'),
+  chkRealtimeAuto: $('chk-realtime-auto'),
+  rtLockBar: $('rt-lock-bar'),
+  rtLiveHud: $('rt-live-hud'),
+  rtHudVal: $('rt-hud-val'),
+  rtHudCorrect: $('rt-hud-correct'),
+  rtHudWrong: $('rt-hud-wrong'),
+  rtHudBlank: $('rt-hud-blank'),
+  btnRtSaveNext: $('btn-rt-save-next'),
+  btnRtResume: $('btn-rt-resume'),
+  btnRtInspect: $('btn-rt-inspect'),
   btnCapture: $('btn-capture'),
+  btnToggleTorch: $('btn-toggle-torch'),
   btnSwitchCamera: $('btn-switch-camera'),
   btnStopCamera: $('btn-stop-camera'),
   cameraError: $('camera-error'),
 
+  // Batch
   batchBar: $('batch-bar'),
   batchStatusText: $('batch-status-text'),
   batchFilename: $('batch-filename'),
@@ -122,6 +158,7 @@ const els = {
   btnBatchSaveNext: $('btn-batch-save-next'),
   btnBatchSaveAll: $('btn-batch-save-all'),
 
+  // Hasil
   scanResultArea: $('scan-result-area'),
   resScoreValue: $('res-score-value'),
   resKkmPill: $('res-kkm-pill'),
@@ -212,6 +249,7 @@ const els = {
 // ============================================================================
 
 function init() {
+  setupOpenCVStatus();
   setupDialogFallbacks();
   setupTabs();
   setupExamControls();
@@ -220,20 +258,37 @@ function init() {
   setupCornerEditorEvents();
   setupResultsControls();
 
-  // Sinkronkan kontrol dengan pengaturan tersimpan
   setScanMode(scanSession.mode, false);
   els.rangeSensitivity.value = String(Math.round(scanSession.sensitivity * 100));
   els.valSensitivity.textContent = `${els.rangeSensitivity.value}%`;
   els.chkAutoSave.checked = scanSession.autoSave;
+  els.chkRealtimeAuto.checked = scanSession.realtimeAutoScan;
 
   renderAll();
+}
+
+function setupOpenCVStatus() {
+  cvClient.onStatusChange(({ status, version, message }) => {
+    if (!els.cvEngineBadge) return;
+    if (status === 'ready') {
+      els.cvEngineBadge.textContent = `OpenCV.js ${version || '4.10'} WASM Siap`;
+      els.cvEngineBadge.className = 'pill pill-success';
+    } else if (status === 'loading') {
+      els.cvEngineBadge.textContent = message || 'Memuat OpenCV.js WASM...';
+      els.cvEngineBadge.className = 'pill pill-info';
+    } else if (status === 'fallback') {
+      els.cvEngineBadge.textContent = message || 'Mode JS Lokal (Offline)';
+      els.cvEngineBadge.className = 'pill pill-warning';
+    }
+  });
+  // Mulai memuat OpenCV.js WASM secara asynchronous di Web Worker segera
+  cvClient.init();
 }
 
 function renderAll() {
   renderExamSwitcher();
   renderKeyTab();
   renderResultsTab();
-  // Jika sudah ada LJK yang sedang ditampilkan, hitung ulang skor terhadap ujian aktif
   if (scanSession.currentAnswers) {
     regradeAndRenderCurrent();
   }
@@ -244,7 +299,6 @@ function renderAll() {
 // ============================================================================
 
 function setupDialogFallbacks() {
-  // Fallback light-dismiss hanya bila browser belum mendukung <dialog closedby>
   if (!('closedBy' in HTMLDialogElement.prototype)) {
     const isOutside = (e, dialog) => {
       const r = dialog.getBoundingClientRect();
@@ -264,7 +318,6 @@ function setupDialogFallbacks() {
     }
   }
 
-  // Tombol tutup generik di dalam dialog
   document.querySelectorAll('[data-close-dialog]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const dlg = btn.closest('dialog');
@@ -295,9 +348,31 @@ function showToast(message, type = 'info') {
   el.className = `toast toast-${type}`;
   el.textContent = message;
   els.toastContainer.appendChild(el);
-  setTimeout(() => {
-    el.remove();
-  }, 3200);
+  setTimeout(() => el.remove(), 3200);
+}
+
+// Nada beep singkat & getar saat auto-capture berhasil di kamera realtime
+function playCaptureFeedback() {
+  try {
+    if (navigator.vibrate) navigator.vibrate(55);
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(880, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(1320, ctx.currentTime + 0.09);
+    gain.gain.setValueAtTime(0.14, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.14);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.15);
+    setTimeout(() => ctx.close().catch(() => {}), 250);
+  } catch {
+    // Abaikan bila autoplay audio dibatasi
+  }
 }
 
 // ============================================================================
@@ -326,7 +401,6 @@ function setupTabs() {
     targetTab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     if (focusTab) targetTab.focus();
 
-    // Matikan kamera jika pindah keluar dari tab Scan
     if (targetTab.id !== 'tab-scan' && scanSession.stream) {
       stopCamera();
     }
@@ -339,7 +413,6 @@ function setupTabs() {
     tab.addEventListener('click', () => activateTab(tab, false));
   });
 
-  // Navigasi keyboard (ArrowLeft/Right, Home, End) — selection follows focus
   els.tablist.addEventListener('keydown', (e) => {
     const currentIdx = els.tabs.indexOf(document.activeElement);
     if (currentIdx < 0) return;
@@ -355,18 +428,13 @@ function setupTabs() {
     }
   });
 
-  // Sinkronkan tab saat find-in-page membuka panel dengan hidden="until-found"
   els.panels.forEach((panel, i) => {
-    panel.addEventListener('beforematch', () => {
-      activateTab(els.tabs[i], false);
-    });
+    panel.addEventListener('beforematch', () => activateTab(els.tabs[i], false));
   });
 
-  // Shortcut tombol antar tab
   els.btnGotoScan.addEventListener('click', () => activateTab($('tab-scan')));
   els.btnEmptyGotoScan.addEventListener('click', () => activateTab($('tab-scan')));
 
-  // Simpan helper global di modul
   window.__activateTabById = (id) => activateTab($(id));
 }
 
@@ -497,10 +565,9 @@ function setupKeyEditorControls() {
     const exam = getActiveExam(state);
     updateExam(state, exam.id, { questionCount: count });
     renderKeyTab();
-    if (scanSession.sourceCanvas) runOmrPipeline();
+    if (scanSession.sourceCanvas) runOmrPipeline(false, false);
   });
 
-  // Event delegation klik bulatan A-E
   els.answerKeyGrid.addEventListener('click', (e) => {
     const btn = e.target.closest('.bubble-btn');
     if (!btn) return;
@@ -508,11 +575,9 @@ function setupKeyEditorControls() {
     const opt = btn.dataset.opt;
     const exam = getActiveExam(state);
 
-    // Klik opsi yang sama akan mengosongkannya, klik opsi lain akan memilihnya
     exam.answerKey[qIdx] = exam.answerKey[qIdx] === opt ? '' : opt;
     updateExam(state, exam.id, { answerKey: exam.answerKey });
 
-    // Update tombol dalam baris ini saja agar sangat responsif
     const row = btn.closest('.key-row');
     row.querySelectorAll('.bubble-btn').forEach((b) => {
       b.setAttribute('aria-pressed', String(b.dataset.opt === exam.answerKey[qIdx]));
@@ -521,11 +586,9 @@ function setupKeyEditorControls() {
     if (scanSession.currentAnswers) regradeAndRenderCurrent();
   });
 
-  // Modal Input Kilat Teks
   els.btnOpenBulkKey.addEventListener('click', () => {
     const exam = getActiveExam(state);
-    const existing = exam.answerKey.slice(0, exam.questionCount).join('');
-    els.bulkKeyTextarea.value = existing;
+    els.bulkKeyTextarea.value = exam.answerKey.slice(0, exam.questionCount).join('');
     updateBulkPreview();
     els.dialogBulkKey.showModal();
   });
@@ -550,14 +613,12 @@ function setupKeyEditorControls() {
     showToast(`${filled} kunci jawaban berhasil diterapkan!`, 'success');
   });
 
-  // Scan Kunci dari LJK Master
   els.btnScanAsKey.addEventListener('click', () => {
     setScanningForKeyMode(true);
     window.__activateTabById('tab-scan');
     showToast('Scan lembar LJK kunci jawaban, lalu klik "Terapkan Sebagai Kunci Jawaban".', 'info');
   });
 
-  // Kosongkan Kunci
   els.btnClearKey.addEventListener('click', async () => {
     const ok = await showConfirmDialog({
       title: 'Kosongkan Semua Kunci Jawaban?',
@@ -594,7 +655,6 @@ function renderKeyTab() {
 
   updateKeyProgressUI(exam);
 
-  // Bangun grid 5 kolom (1-10, 11-20, 21-30, 31-40, 41-50)
   const frag = document.createDocumentFragment();
   const numCols = Math.ceil(exam.questionCount / 10);
 
@@ -615,7 +675,7 @@ function renderKeyTab() {
       const currentVal = exam.answerKey[qIdx] || '';
 
       const row = document.createElement('div');
-      row.className = 'key-row' + ((q - startQ) === 5 ? ' group-gap' : '');
+      row.className = 'key-row' + (q - startQ === 5 ? ' group-gap' : '');
 
       const num = document.createElement('span');
       num.className = 'key-num';
@@ -658,17 +718,17 @@ function updateKeyProgressUI(exam) {
 }
 
 // ============================================================================
-// TAB 2: Scanner, Kamera Live, Upload Single/Batch, Demo LJK
+// TAB 2: Scanner Realtime Dual-Resolution, Kamera Live, Upload & Batch
 // ============================================================================
 
 function setupScanControls() {
-  // Mode Scan: Full LJK vs Kotak Jawaban
   els.segModeBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
       const mode = btn.dataset.scanMode;
       setScanMode(mode, true);
+      resetRealtimeLock();
       if (scanSession.sourceCanvas) {
-        autoDetectAndProcess();
+        runOmrPipeline(true, true);
       }
     });
   });
@@ -679,18 +739,37 @@ function setupScanControls() {
     saveState(state);
   });
 
-  els.btnCancelScanKey.addEventListener('click', () => {
-    setScanningForKeyMode(false);
+  els.chkRealtimeAuto.addEventListener('change', () => {
+    scanSession.realtimeAutoScan = els.chkRealtimeAuto.checked;
+    state.settings.realtimeAutoScan = scanSession.realtimeAutoScan;
+    saveState(state);
+    resetRealtimeLock();
   });
 
-  // Kamera Live
+  els.btnCancelScanKey.addEventListener('click', () => setScanningForKeyMode(false));
+
+  // Kamera Live Realtime
   els.btnStartCamera.addEventListener('click', () => startCamera());
   els.btnStopCamera.addEventListener('click', () => stopCamera());
   els.btnSwitchCamera.addEventListener('click', () => {
     scanSession.facingMode = scanSession.facingMode === 'environment' ? 'user' : 'environment';
     startCamera();
   });
-  els.btnCapture.addEventListener('click', () => captureFromCamera());
+  els.btnToggleTorch.addEventListener('click', () => toggleTorch());
+  els.btnCapture.addEventListener('click', () => captureManualFromCamera());
+
+  // Live HUD Buttons (scan berkelanjutan tanpa menutup kamera!)
+  els.btnRtSaveNext.addEventListener('click', () => {
+    if (!scanSession.savedCurrent && !scanSession.scanningForKey) {
+      saveCurrentResultToStorage();
+    }
+    resumeRealtimeScanning();
+  });
+  els.btnRtResume.addEventListener('click', () => resumeRealtimeScanning());
+  els.btnRtInspect.addEventListener('click', () => {
+    stopCamera();
+    els.scanResultArea.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
 
   // File Upload (Single & Batch)
   els.fileUpload.addEventListener('change', (e) => {
@@ -699,7 +778,7 @@ function setupScanControls() {
     if (files.length) handleUploadedFiles(files);
   });
 
-  // Drag & Drop Zone
+  // Dropzone
   els.dropzone.addEventListener('click', () => els.fileUpload.click());
   els.dropzone.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
@@ -719,10 +798,8 @@ function setupScanControls() {
     if (files.length) handleUploadedFiles(files);
   });
 
-  // Demo LJK Instan (menggunakan ljk/ljk.png)
-  els.btnDemoLjk.addEventListener('click', async () => {
-    await runDemoSimulation();
-  });
+  // Uji Demo LJK
+  els.btnDemoLjk.addEventListener('click', () => runDemoSimulation());
 
   // Batch Controls
   els.btnBatchPrev.addEventListener('click', () => {
@@ -746,30 +823,31 @@ function setupScanControls() {
     scanSession.sensitivity = val / 100;
     state.settings.sensitivity = scanSession.sensitivity;
     saveState(state);
-    if (scanSession.sourceCanvas) runOmrPipeline();
+    if (scanSession.sourceCanvas) runOmrPipeline(false, false);
   });
 
   els.selectColorMode.addEventListener('change', () => {
     const v = els.selectColorMode.value;
     scanSession.colorModeOverride = v === 'blue' ? true : v === 'bw' ? false : null;
-    if (scanSession.sourceCanvas) runOmrPipeline();
+    if (scanSession.sourceCanvas) runOmrPipeline(false, false);
   });
 
   els.btnAutoDetectAgain.addEventListener('click', () => {
-    if (scanSession.sourceCanvas) autoDetectAndProcess();
+    if (scanSession.sourceCanvas) {
+      scanSession.manualCorners = false;
+      runOmrPipeline(true, true);
+    }
   });
 
   els.btnResetCorners.addEventListener('click', () => {
     if (!scanSession.sourceCanvas) return;
     scanSession.corners = DEFAULT_CORNERS[scanSession.mode].map((p) => ({ ...p }));
+    scanSession.manualCorners = true;
     drawCornerEditor();
-    runOmrPipeline();
+    runOmrPipeline(false, false);
   });
 
-  // Simpan Hasil / Terapkan Sebagai Kunci / Scan Lagi
-  els.btnSaveResult.addEventListener('click', () => {
-    saveCurrentResultToStorage();
-  });
+  els.btnSaveResult.addEventListener('click', () => saveCurrentResultToStorage());
 
   els.btnApplyAsKey.addEventListener('click', () => {
     if (!scanSession.currentAnswers) return;
@@ -799,7 +877,7 @@ function setupScanControls() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   });
 
-  // Koreksi manual per nomor soal pada grid detail
+  // Koreksi manual per nomor soal
   els.scanDetailGrid.addEventListener('click', (e) => {
     const item = e.target.closest('.detail-item');
     if (!item || !scanSession.currentAnswers) return;
@@ -808,8 +886,7 @@ function setupScanControls() {
 
     const cycle = ['', 'A', 'B', 'C', 'D', 'E'];
     const cur = scanSession.currentAnswers[idx].selected;
-    const nextIdx = (cycle.indexOf(cur) + 1) % cycle.length;
-    const nextVal = cycle[nextIdx];
+    const nextVal = cycle[(cycle.indexOf(cur) + 1) % cycle.length];
 
     scanSession.currentAnswers[idx] = {
       ...scanSession.currentAnswers[idx],
@@ -824,7 +901,7 @@ function setupScanControls() {
 }
 
 function setScanMode(mode, persist = true) {
-  scanSession.mode = mode === 'jawaban' ? 'jawaban' : 'full';
+  scanSession.mode = mode === 'full' ? 'full' : 'jawaban';
   if (persist) {
     state.settings.scanMode = scanSession.mode;
     saveState(state);
@@ -835,12 +912,11 @@ function setScanMode(mode, persist = true) {
     b.setAttribute('aria-pressed', String(active));
   });
 
-  // Perbarui overlay bingkai kamera
   els.cameraGuide.className = `camera-guide mode-${scanSession.mode}`;
   els.cameraGuideLabel.textContent =
     scanSession.mode === 'full'
-      ? 'Paskan 4 sudut kotak biru LJK di dalam bingkai'
-      : 'Paskan 4 sudut kotak JAWABAN (soal 1–50) di dalam bingkai';
+      ? 'Paskan seluruh lembar LJK A4 — otomatis mengunci saat stabil'
+      : 'Paskan kotak JAWABAN (1–50) — otomatis mengunci saat stabil';
 }
 
 function setScanningForKeyMode(active) {
@@ -850,29 +926,59 @@ function setScanningForKeyMode(active) {
   els.btnSaveResult.hidden = active;
 }
 
+// ============================================================================
+// Kamera Live + Dual-Resolution Realtime Auto-Scan Loop
+// ============================================================================
+
 async function startCamera() {
   stopCamera();
   els.cameraError.hidden = true;
   els.cameraPanel.hidden = false;
+  els.rtLiveHud.hidden = true;
 
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    els.cameraError.textContent = 'Browser ini tidak mendukung akses kamera langsung (atau butuh koneksi HTTPS). Silakan gunakan tombol Upload Foto / Scan.';
+    els.cameraError.textContent =
+      'Browser ini tidak mendukung akses kamera langsung (atau butuh koneksi HTTPS / localhost). Silakan gunakan Upload Foto / Scan.';
     els.cameraError.hidden = false;
     return;
   }
 
   try {
+    // Minta resolusi tinggi + autofocus kontinu untuk akurasi OMR maksimal di HP
     const stream = await navigator.mediaDevices.getUserMedia({
       video: {
         facingMode: { ideal: scanSession.facingMode },
         width: { ideal: 1920 },
-        height: { ideal: 1440 },
+        height: { ideal: 1080 },
+        focusMode: { ideal: 'continuous' },
       },
       audio: false,
     });
+
     scanSession.stream = stream;
+    scanSession.videoTrack = stream.getVideoTracks()[0] || null;
+    scanSession.torchOn = false;
+
+    // Cek dukungan Senter / Flash HP
+    let hasTorch = false;
+    try {
+      const caps = scanSession.videoTrack?.getCapabilities?.();
+      hasTorch = Boolean(caps && caps.torch);
+    } catch {
+      hasTorch = false;
+    }
+    els.btnToggleTorch.hidden = !hasTorch;
+    els.btnToggleTorch.textContent = 'Senter: Mati';
+
     els.cameraVideo.srcObject = stream;
     await els.cameraVideo.play();
+
+    // Mulai loop Dual-Resolution Realtime Tracking!
+    scanSession.rtActive = true;
+    scanSession.rtPausedForResult = false;
+    scanSession.rtProcessingHighRes = false;
+    resetRealtimeLock();
+    startRealtimeLoop();
   } catch (err) {
     console.warn('Kamera gagal dibuka:', err);
     els.cameraError.textContent =
@@ -882,74 +988,339 @@ async function startCamera() {
 }
 
 function stopCamera() {
+  scanSession.rtActive = false;
+  if (scanSession.rtRafId) {
+    cancelAnimationFrame(scanSession.rtRafId);
+    scanSession.rtRafId = 0;
+  }
   if (scanSession.stream) {
     scanSession.stream.getTracks().forEach((t) => t.stop());
     scanSession.stream = null;
   }
+  scanSession.videoTrack = null;
+  scanSession.torchOn = false;
   els.cameraVideo.srcObject = null;
   els.cameraPanel.hidden = true;
+  els.rtLiveHud.hidden = true;
+  clearCameraOverlay();
 }
 
-function captureFromCamera() {
+async function toggleTorch() {
+  if (!scanSession.videoTrack) return;
+  try {
+    scanSession.torchOn = !scanSession.torchOn;
+    await scanSession.videoTrack.applyConstraints({
+      advanced: [{ torch: scanSession.torchOn }],
+    });
+    els.btnToggleTorch.textContent = scanSession.torchOn ? 'Senter: Nyala' : 'Senter: Mati';
+  } catch {
+    scanSession.torchOn = false;
+    els.btnToggleTorch.hidden = true;
+  }
+}
+
+function resetRealtimeLock() {
+  scanSession.rtPrevCorners = null;
+  scanSession.rtStableCount = 0;
+  scanSession.rtLastDetectedCorners = null;
+  els.rtLockBar.style.width = '0%';
+  setRealtimeStatus('searching', scanSession.mode === 'jawaban' ? 'Mencari kotak JAWABAN (1–50)...' : 'Mencari 4 sudut LJK A4...');
+  clearCameraOverlay();
+}
+
+function resumeRealtimeScanning() {
+  scanSession.rtPausedForResult = false;
+  els.rtLiveHud.hidden = true;
+  resetRealtimeLock();
+}
+
+function setRealtimeStatus(stateKind, text) {
+  els.rtStatusDot.className = `rt-dot ${stateKind}`;
+  els.rtStatusText.textContent = text;
+}
+
+function clearCameraOverlay() {
+  const c = els.cameraOverlay;
+  if (!c) return;
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, c.width, c.height);
+}
+
+/**
+ * Menghitung kotak pemetaan object-fit: cover dari video asli ke elemen <video> di layar.
+ */
+function getVideoCoverMapping() {
+  const video = els.cameraVideo;
+  const vRect = video.getBoundingClientRect();
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (!vw || !vh || !vRect.width || !vRect.height) return null;
+
+  const elemAspect = vRect.width / vRect.height;
+  const vidAspect = vw / vh;
+  let renderW, renderH, offsetX, offsetY;
+  if (vidAspect > elemAspect) {
+    renderH = vRect.height;
+    renderW = renderH * vidAspect;
+    offsetX = (renderW - vRect.width) / 2;
+    offsetY = 0;
+  } else {
+    renderW = vRect.width;
+    renderH = renderW / vidAspect;
+    offsetX = 0;
+    offsetY = (renderH - vRect.height) / 2;
+  }
+  return { vw, vh, elemW: vRect.width, elemH: vRect.height, renderW, renderH, offsetX, offsetY };
+}
+
+/**
+ * Menggambar poligon 4 sudut real-time hasil tracking OpenCV di atas tampilan kamera.
+ */
+function drawCameraOverlayQuad(cornersNorm, stableRatio) {
+  const canvas = els.cameraOverlay;
+  const map = getVideoCoverMapping();
+  if (!map) return;
+
+  if (canvas.width !== Math.round(map.elemW) || canvas.height !== Math.round(map.elemH)) {
+    canvas.width = Math.round(map.elemW);
+    canvas.height = Math.round(map.elemH);
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  if (!cornersNorm) return;
+
+  // Konversi koordinat ternormalisasi frame video (0..1) ke posisi layar (mengkompensasi object-fit: cover)
+  const pts = cornersNorm.map((p) => ({
+    x: p.x * map.renderW - map.offsetX,
+    y: p.y * map.renderH - map.offsetY,
+  }));
+
+  const isLocking = stableRatio > 0.25;
+  const strokeColor = isLocking ? '#22c55e' : '#facc15';
+  const fillColor = isLocking ? 'rgba(34, 197, 94, 0.16)' : 'rgba(250, 204, 21, 0.12)';
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  ctx.lineTo(pts[1].x, pts[1].y);
+  ctx.lineTo(pts[2].x, pts[2].y);
+  ctx.lineTo(pts[3].x, pts[3].y);
+  ctx.closePath();
+  ctx.fillStyle = fillColor;
+  ctx.fill();
+  ctx.strokeStyle = strokeColor;
+  ctx.lineWidth = 3.5;
+  ctx.stroke();
+
+  // Titik 4 sudut
+  for (const pt of pts) {
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
+    ctx.fillStyle = strokeColor;
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/**
+ * Loop Tracking Dual-Resolution (Stream 1: Low-Res ~460px, ~10-12 FPS non-blocking).
+ * Jika stabil selama 4 frame berturut-turut, otomatis memicu Stream 2 (High-Res Capture & OMR Grading)!
+ */
+function startRealtimeLoop() {
+  const REQUIRED_STABLE_FRAMES = 4;
+  const TRACK_INTERVAL_MS = 95;
+
+  const tick = async (now) => {
+    if (!scanSession.rtActive) return;
+    scanSession.rtRafId = requestAnimationFrame(tick);
+
+    if (scanSession.rtPausedForResult || scanSession.rtProcessingHighRes) return;
+    if (now - scanSession.rtLastTrackTime < TRACK_INTERVAL_MS) return;
+
+    const video = els.cameraVideo;
+    if (!video.videoWidth || !video.videoHeight || video.readyState < 2) return;
+
+    scanSession.rtLastTrackTime = now;
+
+    // Stream 1: Downsample frame video ke ~460px untuk tracking ultra-cepat di OpenCV Worker
+    const targetW = Math.min(460, video.videoWidth);
+    const scale = targetW / video.videoWidth;
+    const lw = Math.round(video.videoWidth * scale);
+    const lh = Math.round(video.videoHeight * scale);
+    const lowCanvas = scanSession.rtLowResCanvas;
+    if (lowCanvas.width !== lw || lowCanvas.height !== lh) {
+      lowCanvas.width = lw;
+      lowCanvas.height = lh;
+    }
+    lowCanvas.getContext('2d', { willReadFrequently: true }).drawImage(video, 0, 0, lw, lh);
+
+    const track = await cvClient.trackFrame(lowCanvas, scanSession.mode);
+    if (!scanSession.rtActive || scanSession.rtPausedForResult || !track) return;
+
+    if (track.detected && track.corners) {
+      scanSession.rtLastDetectedCorners = track.corners;
+
+      // Cek stabilitas pergerakan sudut dibanding frame sebelumnya
+      if (scanSession.rtPrevCorners) {
+        let maxDelta = 0;
+        for (let i = 0; i < 4; i++) {
+          const d = Math.hypot(
+            track.corners[i].x - scanSession.rtPrevCorners[i].x,
+            track.corners[i].y - scanSession.rtPrevCorners[i].y
+          );
+          if (d > maxDelta) maxDelta = d;
+        }
+        if (maxDelta < 0.022) {
+          scanSession.rtStableCount++;
+        } else {
+          scanSession.rtStableCount = Math.max(0, scanSession.rtStableCount - 1);
+        }
+      } else {
+        scanSession.rtStableCount = 1;
+      }
+      scanSession.rtPrevCorners = track.corners;
+
+      const ratio = Math.min(1, scanSession.rtStableCount / REQUIRED_STABLE_FRAMES);
+      els.rtLockBar.style.width = `${Math.round(ratio * 100)}%`;
+      drawCameraOverlayQuad(track.corners, ratio);
+
+      if (scanSession.realtimeAutoScan) {
+        if (scanSession.rtStableCount >= REQUIRED_STABLE_FRAMES) {
+          // STREAM 2 TRIGGER: Terkunci stabil -> langsung tangkap High-Res penuh & periksa!
+          await triggerHighResCaptureFromCamera(track.corners, true);
+        } else {
+          setRealtimeStatus('locking', `Terkunci (${Math.round(ratio * 100)}%) — tahan sebentar...`);
+        }
+      } else {
+        setRealtimeStatus('locking', 'Kotak terdeteksi! Klik "Jepret Manual" untuk memeriksa');
+      }
+    } else {
+      scanSession.rtStableCount = Math.max(0, scanSession.rtStableCount - 1);
+      if (scanSession.rtStableCount === 0) {
+        scanSession.rtPrevCorners = null;
+        scanSession.rtLastDetectedCorners = null;
+      }
+      els.rtLockBar.style.width = `${Math.round((scanSession.rtStableCount / REQUIRED_STABLE_FRAMES) * 100)}%`;
+      drawCameraOverlayQuad(null, 0);
+      setRealtimeStatus(
+        'searching',
+        scanSession.mode === 'jawaban'
+          ? 'Arahkan kamera ke kotak JAWABAN (1–50)...'
+          : 'Arahkan kamera ke seluruh lembar LJK A4...'
+      );
+    }
+  };
+
+  scanSession.rtRafId = requestAnimationFrame(tick);
+}
+
+/**
+ * Stream 2: Mengambil frame High-Res penuh dari <video> dan memprosesnya di OpenCV.js WASM Worker.
+ * Jika dipicu dari Realtime Auto-Scan, kamera tetap terbuka dengan Live Result HUD agar guru bisa langsung lanjut!
+ */
+async function triggerHighResCaptureFromCamera(trackedCornersNorm = null, stayInCameraHud = true) {
+  const video = els.cameraVideo;
+  if (!video.videoWidth || !video.videoHeight || scanSession.rtProcessingHighRes) return;
+
+  scanSession.rtProcessingHighRes = true;
+  setRealtimeStatus('locked', 'Memproses High-Res (OpenCV.js)...');
+  els.rtLockBar.style.width = '100%';
+
+  try {
+    const fullCanvas = document.createElement('canvas');
+    fullCanvas.width = video.videoWidth;
+    fullCanvas.height = video.videoHeight;
+    fullCanvas.getContext('2d').drawImage(video, 0, 0);
+
+    playCaptureFeedback();
+    clearBatchQueue();
+
+    scanSession.sourceCanvas = fullCanvas;
+    scanSession.sourceLabel = 'Scan Kamera Realtime';
+    scanSession.savedCurrent = false;
+    scanSession.manualCorners = false;
+    // Jika tracking baru saja mendeteksi sudut dengan akurat, tetap biarkan High-Res autoDetect menyempurnakannya di 620px
+    scanSession.corners = trackedCornersNorm || null;
+    els.scanResultArea.hidden = false;
+
+    await runOmrPipeline(true, true);
+
+    if (stayInCameraHud && scanSession.rtActive && scanSession.lastGraded) {
+      scanSession.rtPausedForResult = true;
+      updateRealtimeHud(scanSession.lastGraded);
+      els.rtLiveHud.hidden = false;
+      setRealtimeStatus(
+        'locked',
+        `Selesai (${scanSession.lastOmrResult?.elapsedMs || 0} ms) — Benar ${scanSession.lastGraded.correct} / Salah ${scanSession.lastGraded.wrong}`
+      );
+    }
+  } finally {
+    scanSession.rtProcessingHighRes = false;
+  }
+}
+
+async function captureManualFromCamera() {
   const video = els.cameraVideo;
   if (!video.videoWidth || !video.videoHeight) return;
 
-  const vw = video.videoWidth;
-  const vh = video.videoHeight;
-  let sx = 0, sy = 0, sw = vw, sh = vh;
-
-  // Pada mode 'jawaban', potong tepat di sekitar bingkai panduan (guide-box) + margin 14%
-  // agar bagian atas LJK / meja tidak mengganggu deteksi bingkai kotak jawaban 1-50.
-  if (scanSession.mode === 'jawaban') {
+  // Jika kamera tidak sedang tracking (atau ingin jepret paksa sesuai bingkai panduan),
+  // bila ada tracked corners pakai full frame; bila tidak ada dan mode 'jawaban', crop di sekitar guide-box + margin!
+  const map = getVideoCoverMapping();
+  let canvas;
+  if (!scanSession.rtLastDetectedCorners && scanSession.mode === 'jawaban' && map) {
     const guideBox = els.cameraGuide.querySelector('.guide-box');
     const vRect = video.getBoundingClientRect();
     const gRect = guideBox?.getBoundingClientRect();
-    if (gRect && vRect.width > 0 && vRect.height > 0) {
-      // Hitung pemetaan object-fit: cover dari elemen <video> ke resolusi frame asli
-      const elemAspect = vRect.width / vRect.height;
-      const vidAspect = vw / vh;
-      let renderW, renderH, offsetX, offsetY;
-      if (vidAspect > elemAspect) {
-        renderH = vRect.height;
-        renderW = renderH * vidAspect;
-        offsetX = (renderW - vRect.width) / 2;
-        offsetY = 0;
-      } else {
-        renderW = vRect.width;
-        renderH = renderW / vidAspect;
-        offsetX = 0;
-        offsetY = (renderH - vRect.height) / 2;
-      }
-
-      const relX0 = (gRect.left - vRect.left + offsetX) / renderW;
-      const relY0 = (gRect.top - vRect.top + offsetY) / renderH;
-      const relX1 = (gRect.right - vRect.left + offsetX) / renderW;
-      const relY1 = (gRect.bottom - vRect.top + offsetY) / renderH;
-
-      const padX = (relX1 - relX0) * 0.10;
-      const padY = (relY1 - relY0) * 0.22;
-      const cx0 = Math.max(0, relX0 - padX);
-      const cy0 = Math.max(0, relY0 - padY);
-      const cx1 = Math.min(1, relX1 + padX);
-      const cy1 = Math.min(1, relY1 + padY);
-
-      sx = Math.round(cx0 * vw);
-      sy = Math.round(cy0 * vh);
-      sw = Math.max(200, Math.round((cx1 - cx0) * vw));
-      sh = Math.max(80, Math.round((cy1 - cy0) * vh));
+    if (gRect) {
+      const relX0 = (gRect.left - vRect.left + map.offsetX) / map.renderW;
+      const relY0 = (gRect.top - vRect.top + map.offsetY) / map.renderH;
+      const relX1 = (gRect.right - vRect.left + map.offsetX) / map.renderW;
+      const relY1 = (gRect.bottom - vRect.top + map.offsetY) / map.renderH;
+      const padX = (relX1 - relX0) * 0.12;
+      const padY = (relY1 - relY0) * 0.25;
+      const sx = Math.round(Math.max(0, relX0 - padX) * map.vw);
+      const sy = Math.round(Math.max(0, relY0 - padY) * map.vh);
+      const sw = Math.max(240, Math.round((Math.min(1, relX1 + padX) - Math.max(0, relX0 - padX)) * map.vw));
+      const sh = Math.max(100, Math.round((Math.min(1, relY1 + padY) - Math.max(0, relY0 - padY)) * map.vh));
+      canvas = document.createElement('canvas');
+      canvas.width = sw;
+      canvas.height = sh;
+      canvas.getContext('2d').drawImage(video, sx, sy, sw, sh, 0, 0, sw, sh);
     }
   }
 
-  const canvas = document.createElement('canvas');
-  canvas.width = sw;
-  canvas.height = sh;
-  const ctx = canvas.getContext('2d');
-  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, sw, sh);
+  if (!canvas) {
+    canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext('2d').drawImage(video, 0, 0);
+  }
 
+  playCaptureFeedback();
   stopCamera();
   clearBatchQueue();
-  loadSourceCanvas(canvas, 'Hasil Kamera');
+  await loadSourceCanvas(canvas, 'Hasil Kamera');
 }
+
+function updateRealtimeHud(graded) {
+  els.rtHudVal.textContent = formatScore(graded.score);
+  els.rtHudCorrect.textContent = String(graded.correct);
+  els.rtHudWrong.textContent = String(graded.wrong);
+  els.rtHudBlank.textContent = String(graded.blank);
+  els.btnRtSaveNext.textContent = scanSession.scanningForKey
+    ? 'Terapkan Kunci'
+    : scanSession.savedCurrent
+    ? 'Scan Berikutnya →'
+    : 'Simpan & Scan Lagi';
+}
+
+// ============================================================================
+// Upload File, Batch & Demo Simulation
+// ============================================================================
 
 async function handleUploadedFiles(files) {
   stopCamera();
@@ -986,33 +1357,38 @@ async function processAndSaveEntireBatch() {
   if (!scanSession.batchFiles.length) return;
   const exam = getActiveExam(state);
   let savedCount = 0;
+  els.btnBatchSaveAll.disabled = true;
 
-  for (let i = scanSession.batchIndex; i < scanSession.batchFiles.length; i++) {
-    const file = scanSession.batchFiles[i];
-    try {
-      const canvas = await fileToCanvas(file);
-      const det = detectCornersAuto(canvas, scanSession.mode);
-      const omr = processLJK(canvas, {
-        mode: scanSession.mode,
-        cornersNorm: det.corners,
-        questionCount: exam.questionCount,
-        sensitivity: scanSession.sensitivity,
-        isBlueFormOverride: scanSession.colorModeOverride,
-      });
-      const graded = gradeAnswers(omr.answers, exam.answerKey, exam.scoring);
-      const fallbackName = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
-      addResult(state, {
-        examId: exam.id,
-        studentName: omr.identity.name || fallbackName,
-        participantNo: omr.identity.participantNo || '',
-        className: exam.className || '',
-        packet: omr.identity.packet || exam.packet || '',
-        ...graded,
-      });
-      savedCount++;
-    } catch (err) {
-      console.error('Gagal memproses file batch:', file.name, err);
+  try {
+    for (let i = scanSession.batchIndex; i < scanSession.batchFiles.length; i++) {
+      const file = scanSession.batchFiles[i];
+      try {
+        const canvas = await fileToCanvas(file);
+        const omr = await cvClient.processCanvasHighRes(canvas, {
+          mode: scanSession.mode,
+          autoDetect: true,
+          questionCount: exam.questionCount,
+          sensitivity: scanSession.sensitivity,
+          isBlueFormOverride: scanSession.colorModeOverride,
+          enableAutoSnap: true,
+        });
+        const graded = gradeAnswers(omr.answers, exam.answerKey, exam.scoring);
+        const fallbackName = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
+        addResult(state, {
+          examId: exam.id,
+          studentName: omr.identity?.name || fallbackName,
+          participantNo: omr.identity?.participantNo || '',
+          className: exam.className || '',
+          packet: omr.identity?.packet || exam.packet || '',
+          ...graded,
+        });
+        savedCount++;
+      } catch (err) {
+        console.error('Gagal memproses file batch:', file.name, err);
+      }
     }
+  } finally {
+    els.btnBatchSaveAll.disabled = false;
   }
 
   clearBatchQueue();
@@ -1024,8 +1400,8 @@ async function processAndSaveEntireBatch() {
 async function loadFileIntoScanner(file) {
   try {
     const canvas = await fileToCanvas(file);
-    loadSourceCanvas(canvas, file.name);
-  } catch (err) {
+    await loadSourceCanvas(canvas, file.name);
+  } catch {
     showToast('Gagal membaca file gambar. Pastikan format JPG/PNG valid.', 'error');
   }
 }
@@ -1034,8 +1410,8 @@ async function fileToCanvas(file) {
   const url = URL.createObjectURL(file);
   try {
     const img = await loadImage(url);
-    // Batasi dimensi maksimum agar tetap sangat cepat di perangkat mobile (maks 1800px sisi panjang)
-    const maxSide = 1800;
+    // Resolusi tinggi (maks 2200px) agar OpenCV.js WASM mendapatkan detail bulatan maksimal
+    const maxSide = 2200;
     const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
     const canvas = document.createElement('canvas');
     canvas.width = Math.round(img.naturalWidth * scale);
@@ -1069,7 +1445,7 @@ async function runDemoSimulation() {
       questionCount: exam.questionCount,
     });
     setScanMode('full', false);
-    loadSourceCanvas(simCanvas, `Demo_${sample.name}.png`);
+    await loadSourceCanvas(simCanvas, `Demo_${sample.name}.png`);
     showToast(`Simulasi LJK "${sample.name}" selesai di-scan!`, 'success');
   } catch (err) {
     console.error(err);
@@ -1079,68 +1455,82 @@ async function runDemoSimulation() {
   }
 }
 
-function loadSourceCanvas(canvas, sourceLabel = '') {
+async function loadSourceCanvas(canvas, sourceLabel = '') {
   scanSession.sourceCanvas = canvas;
   scanSession.sourceLabel = sourceLabel;
   scanSession.savedCurrent = false;
+  scanSession.manualCorners = false;
   els.scanResultArea.hidden = false;
-  autoDetectAndProcess();
+  await runOmrPipeline(true, true);
   els.scanResultArea.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
-function autoDetectAndProcess() {
-  const det = detectCornersAuto(scanSession.sourceCanvas, scanSession.mode);
-  scanSession.corners = det.corners;
-  scanSession.autoDetected = det.autoDetected;
-  scanSession.manualCorners = false;
-  scanSession.detectMessage = det.message;
+// ============================================================================
+// Pipeline OMR High-Res Asynchronous (OpenCV.js WASM Worker)
+// ============================================================================
 
-  els.detectStatusBadge.textContent = det.autoDetected ? 'Sudut Terdeteksi Otomatis' : 'Perlu Cek 4 Sudut';
-  els.detectStatusBadge.className = `pill ${det.autoDetected ? 'pill-success' : 'pill-warning'}`;
-
-  // Jika auto-deteksi ragu-ragu, buka panel kalibrasi 4 sudut secara otomatis
-  els.calibrationDetails.open = !det.autoDetected;
-
-  const cStr = det.corners
-    .map((p, i) => `${['TL', 'TR', 'BR', 'BL'][i]}(${(p.x * 100).toFixed(1)}%,${(p.y * 100).toFixed(1)}%)`)
-    .join(' · ');
-  els.calibrationHint.innerHTML = `Seret pin <strong>TL</strong>, <strong>TR</strong>, <strong>BR</strong>, <strong>BL</strong> untuk koreksi real-time. <span class="muted-text">[${cStr}]</span>`;
-
-  drawCornerEditor();
-  runOmrPipeline(true);
-}
-
-function runOmrPipeline(populateIdentity = false) {
-  if (!scanSession.sourceCanvas || !scanSession.corners) return;
+async function runOmrPipeline(populateIdentity = false, autoDetect = false) {
+  if (!scanSession.sourceCanvas) return;
   const exam = getActiveExam(state);
+  const token = ++scanSession.processToken;
 
-  const omr = processLJK(scanSession.sourceCanvas, {
+  els.detectStatusBadge.textContent = 'Memproses (OpenCV)...';
+  els.detectStatusBadge.className = 'pill pill-info';
+
+  const omr = await cvClient.processCanvasHighRes(scanSession.sourceCanvas, {
     mode: scanSession.mode,
-    cornersNorm: scanSession.corners,
+    cornersNorm: autoDetect ? null : scanSession.corners,
+    autoDetect,
     questionCount: exam.questionCount,
     sensitivity: scanSession.sensitivity,
     isBlueFormOverride: scanSession.colorModeOverride,
     enableAutoSnap: !scanSession.manualCorners,
   });
 
+  // Abaikan jika sudah ada permintaan baru yang menggantikannya
+  if (token !== scanSession.processToken) return;
+
+  scanSession.corners = omr.corners;
+  scanSession.autoDetected = omr.autoDetected;
+  scanSession.detectMessage = omr.detectMessage;
   scanSession.lastOmrResult = omr;
   scanSession.currentAnswers = omr.answers.map((a) => ({ ...a }));
   scanSession.savedCurrent = false;
 
+  const engineTag = omr.engine === 'opencv-wasm' ? 'OpenCV' : 'JS';
+  if (autoDetect) {
+    els.detectStatusBadge.textContent = omr.autoDetected
+      ? `Terdeteksi Otomatis (${engineTag} · ${omr.elapsedMs} ms)`
+      : 'Perlu Cek 4 Sudut';
+    els.detectStatusBadge.className = `pill ${omr.autoDetected ? 'pill-success' : 'pill-warning'}`;
+    els.calibrationDetails.open = !omr.autoDetected;
+  } else {
+    els.detectStatusBadge.textContent = `Diperbarui (${engineTag} · ${omr.elapsedMs} ms)`;
+    els.detectStatusBadge.className = 'pill pill-success';
+  }
+
+  const cStr = scanSession.corners
+    .map((p, i) => `${['TL', 'TR', 'BR', 'BL'][i]}(${(p.x * 100).toFixed(1)}%,${(p.y * 100).toFixed(1)}%)`)
+    .join(' · ');
+  els.calibrationHint.innerHTML = `Seret pin <strong>TL</strong>, <strong>TR</strong>, <strong>BR</strong>, <strong>BL</strong> untuk koreksi real-time. <span class="muted-text">[${cStr}]</span>`;
+
+  drawCornerEditor();
+
   if (populateIdentity) {
     const fallbackName =
-      scanSession.sourceLabel && !scanSession.sourceLabel.startsWith('Hasil Kamera')
+      scanSession.sourceLabel &&
+      !scanSession.sourceLabel.startsWith('Hasil Kamera') &&
+      !scanSession.sourceLabel.startsWith('Scan Kamera')
         ? scanSession.sourceLabel.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ')
         : '';
-    els.inpStudentName.value = omr.identity.name || fallbackName;
-    els.inpParticipantNo.value = omr.identity.participantNo || '';
+    els.inpStudentName.value = omr.identity?.name || fallbackName;
+    els.inpParticipantNo.value = omr.identity?.participantNo || '';
     els.inpStudentClass.value = exam.className || '';
-    els.inpStudentPacket.value = omr.identity.packet || exam.packet || '';
+    els.inpStudentPacket.value = omr.identity?.packet || exam.packet || '';
   }
 
   regradeAndRenderCurrent();
 
-  // Auto-simpan bila diaktifkan dan bukan sedang scan kunci
   if (populateIdentity && scanSession.autoSave && !scanSession.scanningForKey && scanSession.autoDetected) {
     saveCurrentResultToStorage(true);
   }
@@ -1152,7 +1542,6 @@ function regradeAndRenderCurrent() {
   const graded = gradeAnswers(scanSession.currentAnswers, exam.answerKey, exam.scoring);
   scanSession.lastGraded = graded;
 
-  // Skor & breakdown
   els.resScoreValue.textContent = formatScore(graded.score);
   els.resCorrect.textContent = graded.correct;
   els.resWrong.textContent = graded.wrong;
@@ -1174,11 +1563,9 @@ function regradeAndRenderCurrent() {
     els.resKkmPill.className = 'pill pill-danger';
   }
 
-  // Tombol simpan
   els.btnSaveResult.disabled = scanSession.savedCurrent;
   els.btnSaveResult.textContent = scanSession.savedCurrent ? '✓ Sudah Tersimpan' : 'Simpan ke Rekap Nilai';
 
-  // Gambar overlay hasil pemeriksaan kotak jawaban
   const overlay = renderGradedOverlay(
     scanSession.lastOmrResult.jawabanCanvas,
     scanSession.lastOmrResult.jawabanLayout,
@@ -1188,7 +1575,6 @@ function regradeAndRenderCurrent() {
   els.overlayCanvas.height = overlay.height;
   els.overlayCanvas.getContext('2d').drawImage(overlay, 0, 0);
 
-  // Render grid detail interaktif (klik untuk koreksi manual)
   renderDetailGrid(els.scanDetailGrid, graded.details, false);
 }
 
@@ -1200,19 +1586,9 @@ function renderDetailGrid(container, details, readonly = false) {
     if (!readonly) el.type = 'button';
     el.className = `detail-item grade-${d.grade}${readonly ? ' readonly' : ''}`;
     el.dataset.idx = String(idx);
-    if (!readonly) {
-      el.title = `Klik untuk koreksi manual soal nomor ${d.number}`;
-    }
+    if (!readonly) el.title = `Klik untuk koreksi manual soal nomor ${d.number}`;
 
-    const icon =
-      d.grade === 'correct'
-        ? '✓'
-        : d.grade === 'wrong'
-        ? '✗'
-        : d.grade === 'multiple'
-        ? '!'
-        : '—';
-
+    const icon = d.grade === 'correct' ? '✓' : d.grade === 'wrong' ? '✗' : d.grade === 'multiple' ? '!' : '—';
     el.innerHTML = `
       <div class="detail-item-top">
         <span>No. ${d.number}</span>
@@ -1258,7 +1634,7 @@ function saveCurrentResultToStorage(silent = false) {
 }
 
 // ============================================================================
-// Editor 4 Sudut Interaktif (Mouse & Touch Pointer Events)
+// Editor 4 Sudut Interaktif (Mouse & Touch)
 // ============================================================================
 
 function setupCornerEditorEvents() {
@@ -1276,7 +1652,7 @@ function setupCornerEditorEvents() {
     if (!scanSession.corners) return;
     const p = getPointerNorm(e);
     let bestIdx = -1;
-    let bestDist = 0.085; // radius sentuh besar agar nyaman di layar HP
+    let bestDist = 0.085;
     scanSession.corners.forEach((c, idx) => {
       const d = Math.hypot(c.x - p.x, c.y - p.y);
       if (d < bestDist) {
@@ -1293,25 +1669,16 @@ function setupCornerEditorEvents() {
 
   canvas.addEventListener('pointermove', (e) => {
     if (scanSession.draggingCornerIdx < 0 || !scanSession.corners) return;
-    const p = getPointerNorm(e);
-    scanSession.corners[scanSession.draggingCornerIdx] = p;
+    scanSession.corners[scanSession.draggingCornerIdx] = getPointerNorm(e);
     scanSession.manualCorners = true;
     drawCornerEditor();
-
-    if (!scanSession.recomputeScheduled) {
-      scanSession.recomputeScheduled = true;
-      requestAnimationFrame(() => {
-        scanSession.recomputeScheduled = false;
-        runOmrPipeline(false);
-      });
-    }
   });
 
   const endDrag = () => {
     if (scanSession.draggingCornerIdx >= 0) {
       scanSession.draggingCornerIdx = -1;
       drawCornerEditor();
-      runOmrPipeline(false);
+      runOmrPipeline(false, false);
     }
   };
   canvas.addEventListener('pointerup', endDrag);
@@ -1323,7 +1690,6 @@ function drawCornerEditor() {
   const src = scanSession.sourceCanvas;
   const canvas = els.cornerCanvas;
 
-  // Ukuran pratinjau proporsional
   const maxW = 760;
   const scale = Math.min(1, maxW / src.width);
   canvas.width = Math.round(src.width * scale);
@@ -1337,7 +1703,6 @@ function drawCornerEditor() {
     y: p.y * canvas.height,
   }));
 
-  // Poligon pembatas area LJK
   ctx.save();
   ctx.beginPath();
   ctx.moveTo(pts[0].x, pts[0].y);
@@ -1351,12 +1716,10 @@ function drawCornerEditor() {
   ctx.lineWidth = 2.5;
   ctx.stroke();
 
-  // Handle 4 sudut
   const labels = ['TL', 'TR', 'BR', 'BL'];
   pts.forEach((pt, idx) => {
     const active = idx === scanSession.draggingCornerIdx;
     const r = active ? 16 : 13;
-
     ctx.beginPath();
     ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
     ctx.fillStyle = active ? '#f59e0b' : '#0f569c';
@@ -1436,7 +1799,6 @@ function setupResultsControls() {
     showToast('Seluruh hasil ujian ini telah dihapus.', 'info');
   });
 
-  // Event delegation tombol Detail / Hapus pada tabel
   els.resultsTbody.addEventListener('click', async (e) => {
     const btnDetail = e.target.closest('[data-view-result]');
     if (btnDetail) {
@@ -1483,10 +1845,7 @@ function renderResultsTab() {
   els.itemAnalysisCard.hidden = !hasData;
 
   renderResultsTableOnly();
-
-  if (hasData) {
-    renderItemAnalysis(analytics.itemAnalysis);
-  }
+  if (hasData) renderItemAnalysis(analytics.itemAnalysis);
 }
 
 function renderResultsTableOnly() {
@@ -1583,5 +1942,4 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-// Jalankan aplikasi
 init();

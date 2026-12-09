@@ -133,16 +133,19 @@
         <div class="card scan-controls-card">
           <div class="scan-header-row">
             <div>
-              <h2 class="section-title">Scan &amp; Periksa LJK</h2>
-              <p class="muted-text">Arahkan kamera ke LJK atau unggah foto/hasil scan. Hasil &amp; nilai langsung muncul otomatis.</p>
+              <div class="title-with-badge">
+                <h2 class="section-title">Scan &amp; Periksa LJK</h2>
+                <span id="cv-engine-badge" class="pill pill-info">Memuat OpenCV.js WASM...</span>
+              </div>
+              <p class="muted-text">Arahkan kamera ke kotak JAWABAN untuk deteksi otomatis realtime tanpa upload, atau unggah foto/scan.</p>
             </div>
 
             <div class="segmented" role="group" aria-label="Mode area scan LJK">
-              <button type="button" class="seg-btn active" data-scan-mode="full" aria-pressed="true">
-                LJK Utuh (A4)
-              </button>
-              <button type="button" class="seg-btn" data-scan-mode="jawaban" aria-pressed="false">
+              <button type="button" class="seg-btn active" data-scan-mode="jawaban" aria-pressed="true">
                 Kotak Jawaban (1–50)
+              </button>
+              <button type="button" class="seg-btn" data-scan-mode="full" aria-pressed="false">
+                LJK Utuh (A4)
               </button>
             </div>
           </div>
@@ -153,7 +156,7 @@
                 <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
                 <circle cx="12" cy="13" r="4"/>
               </svg>
-              Buka Kamera
+              Scan Realtime (Kamera)
             </button>
 
             <label class="btn btn-secondary btn-lg file-btn">
@@ -182,22 +185,57 @@
             </label>
           </div>
 
-          <!-- Area Kamera Live -->
+          <!-- Area Kamera Live Realtime (Dual-Resolution OpenCV.js) -->
           <div id="camera-panel" class="camera-panel" hidden>
-            <div class="camera-stage">
+            <div class="camera-topbar">
+              <div class="camera-status-pill">
+                <span id="rt-status-dot" class="rt-dot"></span>
+                <span id="rt-status-text">Mencari kotak JAWABAN (1–50)...</span>
+              </div>
+              <label class="checkbox-inline">
+                <input type="checkbox" id="chk-realtime-auto" checked>
+                <span>Auto-Scan Realtime</span>
+              </label>
+            </div>
+
+            <div class="camera-stage" id="camera-stage">
               <video id="camera-video" autoplay playsinline muted></video>
-              <div id="camera-guide" class="camera-guide mode-full" aria-hidden="true">
+              <canvas id="camera-overlay" class="camera-overlay" aria-hidden="true"></canvas>
+              <div id="camera-guide" class="camera-guide mode-jawaban" aria-hidden="true">
                 <div class="guide-box">
                   <span class="guide-corner tl"></span>
                   <span class="guide-corner tr"></span>
                   <span class="guide-corner br"></span>
                   <span class="guide-corner bl"></span>
-                  <span id="camera-guide-label" class="guide-label">Paskan 4 sudut kotak biru LJK di dalam bingkai</span>
+                  <span id="camera-guide-label" class="guide-label">Paskan kotak JAWABAN (1–50) — otomatis mengunci saat stabil</span>
                 </div>
               </div>
+              <div id="rt-lock-bar-wrap" class="rt-lock-bar-wrap" aria-hidden="true">
+                <div id="rt-lock-bar" class="rt-lock-bar" style="width: 0%"></div>
+              </div>
             </div>
+
+            <!-- Live Result HUD muncul instan tanpa menutup kamera -->
+            <div id="rt-live-hud" class="rt-live-hud" hidden>
+              <div class="rt-hud-score">
+                <span class="rt-hud-label">NILAI</span>
+                <strong id="rt-hud-val">0</strong>
+              </div>
+              <div class="rt-hud-counts">
+                <span class="hud-chip chip-ok">Benar: <strong id="rt-hud-correct">0</strong></span>
+                <span class="hud-chip chip-err">Salah: <strong id="rt-hud-wrong">0</strong></span>
+                <span class="hud-chip chip-blank">Kosong: <strong id="rt-hud-blank">0</strong></span>
+              </div>
+              <div class="rt-hud-actions">
+                <button type="button" id="btn-rt-save-next" class="btn btn-sm btn-primary">Simpan &amp; Scan Lagi</button>
+                <button type="button" id="btn-rt-resume" class="btn btn-sm btn-secondary">Scan Ulang</button>
+                <button type="button" id="btn-rt-inspect" class="btn btn-sm btn-ghost">Lihat Detail</button>
+              </div>
+            </div>
+
             <div class="camera-controls">
-              <button type="button" id="btn-capture" class="btn btn-primary btn-lg">Jepret &amp; Periksa</button>
+              <button type="button" id="btn-capture" class="btn btn-primary btn-lg">Jepret Manual</button>
+              <button type="button" id="btn-toggle-torch" class="btn btn-secondary" hidden>Senter: Mati</button>
               <button type="button" id="btn-switch-camera" class="btn btn-secondary">Ganti Kamera</button>
               <button type="button" id="btn-stop-camera" class="btn btn-ghost">Tutup Kamera</button>
             </div>

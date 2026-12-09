@@ -49,9 +49,10 @@ function createInitialState() {
     exams: [defaultExam],
     results: [], // [{ id, examId, studentName, participantNo, className, packet, correct, wrong, blank, multiple, score, totalQuestions, keyedCount, details, scannedAt }]
     settings: {
-      scanMode: 'full', // 'full' | 'jawaban'
+      scanMode: 'jawaban', // 'jawaban' (default untuk kamera HP) | 'full'
       sensitivity: 0.50,
       autoSave: false,
+      realtimeAutoScan: true,
     },
   };
 }
@@ -76,9 +77,10 @@ export function loadState() {
     }
     if (!Array.isArray(parsed.results)) parsed.results = [];
     parsed.settings = {
-      scanMode: 'full',
+      scanMode: 'jawaban',
       sensitivity: 0.50,
       autoSave: false,
+      realtimeAutoScan: true,
       ...(parsed.settings || {}),
     };
     return parsed;
